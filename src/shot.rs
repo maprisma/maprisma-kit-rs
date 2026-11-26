@@ -190,11 +190,24 @@ pub fn pictures_dir() -> PathBuf {
     pictures_dir_in(&home(), &config_home())
 }
 
-/// Base pictures directory for `app` (uses [`AppInfo::pictures_dir_override`] if set).
+/// Base pictures directory for `app`. Uses [`AppInfo::pictures_dir_override`] when set and
+/// absolute; ignores non-absolute overrides and falls back to [`pictures_dir`].
 pub fn pictures_dir_for(app: &AppInfo) -> PathBuf {
-    app.pictures_dir_override
-        .clone()
-        .unwrap_or_else(pictures_dir)
+    match app.pictures_dir_override.as_deref() {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        _ => pictures_dir(),
+    }
+}
+
+fn checked_pictures_dir_for(app: &AppInfo) -> io::Result<PathBuf> {
+    match app.pictures_dir_override.as_deref() {
+        Some(dir) if !dir.is_absolute() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pictures_dir_override must be an absolute path",
+        )),
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => Ok(pictures_dir()),
+    }
 }
 
 fn check_folder_name(name: &str) -> io::Result<&str> {
@@ -411,6 +424,40 @@ pub fn stamp() -> String {
     )
 }
 
+const MAX_NAME_ATTEMPTS: usize = 64;
+
+fn save_picture_with_hook_in(
+    pictures: &Path,
+    home: &Path,
+    folder_name: &str,
+    prefix: &str,
+    png: &[u8],
+    stamp: &str,
+    mut before_write: impl FnMut(RawFd, &str),
+) -> io::Result<Saved> {
+    let where_ = pictures.join(check_folder_name(folder_name)?);
+    let dir = private_folder(&where_)?;
+    for _ in 0..MAX_NAME_ATTEMPTS {
+        let name = free_name(dir.as_raw_fd(), prefix, stamp)?;
+        before_write(dir.as_raw_fd(), &name);
+        match write_new(dir.as_raw_fd(), &name, png) {
+            Ok(()) => {
+                let path = where_.join(name);
+                return Ok(Saved {
+                    shown: shown_in(&path, home),
+                    path,
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not pick a free screenshot file name",
+    ))
+}
+
 fn save_picture_with_prefix_in(
     pictures: &Path,
     home: &Path,
@@ -419,15 +466,7 @@ fn save_picture_with_prefix_in(
     png: &[u8],
     stamp: &str,
 ) -> io::Result<Saved> {
-    let where_ = pictures.join(check_folder_name(folder_name)?);
-    let dir = private_folder(&where_)?;
-    let name = free_name(dir.as_raw_fd(), prefix, stamp)?;
-    write_new(dir.as_raw_fd(), &name, png)?;
-    let path = where_.join(name);
-    Ok(Saved {
-        shown: shown_in(&path, home),
-        path,
-    })
+    save_picture_with_hook_in(pictures, home, folder_name, prefix, png, stamp, |_, _| {})
 }
 
 /// Saves a PNG as `<pictures>/<folder name>/<slug>-<stamp>[-n].png`.
@@ -463,9 +502,11 @@ pub fn save_picture_for_in(
     )
 }
 
-/// Saves a PNG for `app`, honouring [`AppInfo::pictures_dir_override`] and [`AppInfo::file_prefix`].
+/// Saves a PNG for `app`, honouring [`AppInfo::pictures_dir_override`] (must be absolute) and
+/// [`AppInfo::file_prefix`].
 pub fn save_picture_for(app: &AppInfo, png: &[u8]) -> io::Result<Saved> {
-    save_picture_for_in(app, &pictures_dir_for(app), &home(), png, &stamp())
+    let pictures = checked_pictures_dir_for(app)?;
+    save_picture_for_in(app, &pictures, &home(), png, &stamp())
 }
 
 fn picture_name(name: &str) -> bool {
@@ -545,9 +586,11 @@ pub fn save_note_for_in(
     save_note_in(pictures, home, picture, app.name(), text)
 }
 
-/// Saves the note next to `picture` for `app`, honouring [`AppInfo::pictures_dir_override`].
+/// Saves the note next to `picture` for `app`, honouring [`AppInfo::pictures_dir_override`]
+/// (must be absolute).
 pub fn save_note_for(app: &AppInfo, picture: &Path, text: &str) -> io::Result<Option<Saved>> {
-    save_note_for_in(app, &pictures_dir_for(app), &home(), picture, text)
+    let pictures = checked_pictures_dir_for(app)?;
+    save_note_for_in(app, &pictures, &home(), picture, text)
 }
 
 // ------------------------------------------------------------------ picture
@@ -649,6 +692,10 @@ pub fn is_shot_key(
 
 /// Builds the standard F12 note/error overlay card from [`Phase`] using caller-supplied
 /// [`ShotLabels`], container style, and message callbacks (holding no hardcoded translations).
+///
+/// **Note on `note_id`:** Prefer creating `note_id` with `cosmic::widget::Id::unique()` (e.g.
+/// stored in a `LazyLock<Id>` or app struct) rather than `Id::new("...")` to avoid a known crash
+/// in the `libcosmic` fork when focusing named-ID text inputs.
 #[cfg(feature = "shot-ui")]
 pub fn note_overlay<'a, M>(
     phase: &'a Phase,
@@ -780,6 +827,73 @@ mod tests {
 
         let default_prefix_app = AppInfo::new("id", "Maprisma Home");
         assert_eq!(effective_prefix(&default_prefix_app), "maprisma-home");
+
+        // Relative pictures_dir_override is ignored by pictures_dir_for and rejected by save_*_for.
+        let rel_app = AppInfo::new("id", "Maprisma Test").with_pictures_dir("relative/pics");
+        assert_eq!(pictures_dir_for(&rel_app), pictures_dir());
+        assert_eq!(
+            save_picture_for(&rel_app, b"png").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            save_note_for(&rel_app, &saved.path, "note")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(save_screenshot_for(&rel_app, &[255, 0, 0, 255], 1, 1).is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retries_on_already_exists_race() {
+        let root = scratch("race");
+        let pictures = root.join("Pictures");
+
+        // Deterministic collision: simulate another process racing into the chosen name twice.
+        let mut injected = 0;
+        let saved = save_picture_with_hook_in(
+            &pictures,
+            &root,
+            "Race App",
+            "race-app",
+            b"ours",
+            "20261110-120000",
+            |dir, name| {
+                if injected < 2 {
+                    injected += 1;
+                    write_new(dir, name, b"racer").unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(saved.path.ends_with("race-app-20261110-120000-3.png"));
+        assert_eq!(std::fs::read(&saved.path).unwrap(), b"ours");
+
+        // Multi-threaded concurrent F12 presses in the same second all succeed with unique names.
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let pics = pictures.clone();
+                let home = root.clone();
+                std::thread::spawn(move || {
+                    save_picture_in(
+                        &pics,
+                        &home,
+                        "Concurrent",
+                        format!("shot-{i}").as_bytes(),
+                        "20261110-120001",
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        let mut paths = std::collections::BTreeSet::new();
+        for h in handles {
+            assert!(paths.insert(h.join().unwrap().path));
+        }
+        assert_eq!(paths.len(), 8);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -122,51 +122,30 @@ pub fn not_users_size(sharp_corners: bool) -> bool {
     if cfg!(test) || !on_hyprland() {
         return sharp_corners;
     }
-    let out = std::process::Command::new("hyprctl")
-        .args(["-j", "clients"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    match out {
-        Ok(out) => hypr_not_users(&out.stdout, std::process::id()).unwrap_or(sharp_corners),
-        Err(_) => sharp_corners,
+    match hyprctl(&["-j", "clients"]) {
+        Some(out) => hypr_not_users(&out, std::process::id()).unwrap_or(sharp_corners),
+        None => sharp_corners,
     }
 }
 
-/// Hyprland as `look` decides the desktop: `MAPRISMA_DESKTOP`, else `XDG_CURRENT_DESKTOP`; only
-/// without both, Hyprland's instance signature with its socket present. A stale
-/// `HYPRLAND_INSTANCE_SIGNATURE` stays in the systemd user environment after a Hyprland session,
-/// so it never counts in a KDE or COSMIC session.
+/// Hyprland as [`crate::desktop`] decides the desktop: `MAPRISMA_DESKTOP`, else
+/// `XDG_CURRENT_DESKTOP`; only without both, Hyprland's instance signature with its socket
+/// present. A stale `HYPRLAND_INSTANCE_SIGNATURE` stays in the systemd user environment after a
+/// Hyprland session, so it never counts in a KDE or COSMIC session.
 pub fn hyprland_session(forced: &str, current: &str, socket: impl FnOnce() -> bool) -> bool {
-    let forced = forced.trim().to_ascii_lowercase();
-    if matches!(forced.as_str(), "cosmic" | "kde" | "hyprland" | "other") {
-        return forced == "hyprland";
-    }
-    if !current.trim().is_empty() {
-        return current
-            .split(':')
-            .any(|d| d.trim().eq_ignore_ascii_case("hyprland"));
+    let forced_opt = (!forced.trim().is_empty()).then_some(forced);
+    let forced_valid = forced_opt
+        .map(|f| f.trim().to_ascii_lowercase())
+        .is_some_and(|f| matches!(f.as_str(), "cosmic" | "kde" | "hyprland" | "other"));
+    if forced_valid || !current.trim().is_empty() {
+        return crate::desktop::desktop_from(forced_opt, current)
+            == crate::desktop::Desktop::Hyprland;
     }
     socket()
 }
 
 fn on_hyprland() -> bool {
-    let var = |name: &str| std::env::var(name).unwrap_or_default();
-    hyprland_session(&var("MAPRISMA_DESKTOP"), &var("XDG_CURRENT_DESKTOP"), || {
-        let (runtime, signature) = (var("XDG_RUNTIME_DIR"), var("HYPRLAND_INSTANCE_SIGNATURE"));
-        let signature = signature.trim();
-        !runtime.is_empty()
-            && !signature.is_empty()
-            && signature
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            && !signature.starts_with('.')
-            && std::path::Path::new(&runtime)
-                .join("hypr")
-                .join(signature)
-                .join(".socket.sock")
-                .exists()
-    })
+    crate::desktop::desktop() == crate::desktop::Desktop::Hyprland
 }
 
 /// From `hyprctl -j clients`: `Some(true)` when this pid's window is tiled or fullscreen,
@@ -252,14 +231,11 @@ fn offshot() -> bool {
     std::env::var_os("MAPRISMA_OFFSHOT").is_some_and(|v| !v.is_empty())
 }
 
+const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
+const HYPRCTL_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 fn hyprctl(args: &[&str]) -> Option<Vec<u8>> {
-    let out = std::process::Command::new("hyprctl")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then_some(out.stdout)
+    crate::cmd::run_bounded("hyprctl", args, HYPRCTL_TIMEOUT, HYPRCTL_MAX_BYTES)
 }
 
 /// Where the user left this process's window (Hyprland only; `None` elsewhere, in unit tests, or

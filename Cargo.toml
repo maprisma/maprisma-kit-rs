@@ -2,6 +2,7 @@
 name = "maprisma-kit"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "Shared desktop look, corner radii, window size/position persistence, safe F12 screenshots, and tray window presentation for Maprisma Rust apps"
 repository = "https://github.com/maprisma/maprisma-kit-rs"
@@ -9,7 +10,7 @@ repository = "https://github.com/maprisma/maprisma-kit-rs"
 [features]
 default = ["look", "corners", "window-size", "shot", "shot-ui", "present"]
 # Desktop theme, palette, fonts, window radius, and text scaling outside COSMIC.
-look = ["dep:libcosmic", "dep:serde_json"]
+look = ["dep:libcosmic", "dep:libc", "dep:serde_json"]
 # Corner radius presets and theme application wired to `look`.
 corners = ["look"]
 # Window size & Hyprland position persistence helpers.

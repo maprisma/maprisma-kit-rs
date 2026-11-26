@@ -4,18 +4,19 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 
 ## Modules & Cargo Features
 
-All modules are enabled by default, and individually feature-gated so tray binaries and lightweight helpers only compile what they need:
+`maprisma_kit::AppInfo` and `maprisma_kit::desktop` are always available (std-only, zero extra dependencies). All other modules are enabled by default and individually feature-gated:
 
 | Feature | Module | Dependencies | Description |
 | --- | --- | --- | --- |
-| `look` *(default)* | `maprisma_kit::look` | `libcosmic`, `serde_json` | Desktop detection (`COSMIC`, `Hyprland`, `KDE`, `Other`), colour palettes, desktop interface/monospace fonts, window corner radius, GTK text scaling, and cached `libcosmic` themes. |
+| *(always on)* | `maprisma_kit::desktop` | `std` only | Unified desktop detection (`COSMIC`, `Hyprland`, `KDE`, `Other`), `XDG_CURRENT_DESKTOP` + session fallbacks, and live Hyprland socket validation. |
+| `look` *(default)* | `maprisma_kit::look` | `libcosmic`, `libc`, `serde_json` | Desktop colour palettes, interface/monospace fonts, window corner radius, GTK text scaling, bounded no-follow config reads, timed `hyprctl`/`gsettings` queries, and cached `libcosmic` themes. |
 | `corners` *(default)* | `maprisma_kit::corners` | `look` | Corner radius presets (`"desktop"`, `"slight"`, `"rounded"`, `"square"`), cached `Sizes` and themes, `system_theme_update`, and `apply` / `apply_window` / `set_app_theme` helpers. |
-| `window-size` *(default)* | `maprisma_kit::window_size` | `serde_json` | Window size clamping, JSON persistence, `Debounce` with Hyprland `moved()` / `saved_position()`, and Hyprland floating window position save/restore. |
-| `shot` *(default)* | `maprisma_kit::shot` | `libc`, `png` | Safe F12 PNG screenshot and optional `.txt` note persistence (`0700` private dir, `O_NOFOLLOW`, `O_EXCL`, `0600`, `fsync`, bounded `user-dirs.dirs` read, premultiplied-alpha PNG encoding), parameterized by `AppInfo` and `ShotLabels`. |
+| `window-size` *(default)* | `maprisma_kit::window_size` | `serde_json` | Window size clamping, JSON persistence, `Debounce` with Hyprland `moved()` / `saved_position()`, and timed Hyprland floating window position save/restore. |
+| `shot` *(default)* | `maprisma_kit::shot` | `libc`, `png` | Safe F12 PNG screenshot and optional `.txt` note persistence (`0700` private dir, `O_NOFOLLOW`, `O_EXCL`, `0600`, `fsync`, `AlreadyExists` retry, bounded `user-dirs.dirs` read, premultiplied-alpha PNG encoding), parameterized by `AppInfo` and `ShotLabels`. |
 | `shot-ui` *(default)* | `maprisma_kit::shot` | `shot`, `libcosmic` | `is_shot_key` F12 shortcut matcher and `note_overlay` widget builder using caller-supplied `ShotLabels` and callbacks (no hardcoded translations). |
 | `present` *(default)* | `maprisma_kit::present` | `zbus`, `tokio` | Raises and un-minimizes an already-open Wayland window on Hyprland (`hyprctl`) or KDE (one-off KWin script over D-Bus) from a tray helper. |
 
-`maprisma_kit::AppInfo` is always available so callers pass app identity (`id`, `name`, optional `file_prefix`, optional `pictures_dir_override`) explicitly.
+`maprisma_kit::AppInfo` lets callers pass app identity (`id`, `name`, optional `file_prefix`, optional absolute `pictures_dir_override`) explicitly.
 
 ## Usage in Maprisma Apps
 
@@ -27,8 +28,24 @@ maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.
 ```
 
 ```rust
-use maprisma_kit::{AppInfo, corners, look, present, shot, window_size};
+use maprisma_kit::{AppInfo, corners, desktop, look, present, shot, window_size};
 ```
+
+### COSMIC theme updates (`corners::system_theme_update`)
+
+Apps using `corners` **must** forward `cosmic::Application::system_theme_update` to `corners::system_theme_update`:
+
+```rust
+fn system_theme_update(
+    &mut self,
+    _keys: &[&'static str],
+    new_theme: &cosmic::cosmic_theme::Theme,
+) -> cosmic::Task<cosmic::Action<Message>> {
+    corners::system_theme_update(&self.corners, new_theme, self.window_mode)
+}
+```
+
+On COSMIC, `corners` caches the system desktop corner radius (`SYSTEM_RADIUS`) and derived themes (`THEME_CACHE`). Forwarding `system_theme_update` is what invalidates those caches when the user changes COSMIC Settings' corner radius, light/dark mode, or accent colour.
 
 ### Lightweight tray-only crate (no `libcosmic`)
 
@@ -36,6 +53,8 @@ use maprisma_kit::{AppInfo, corners, look, present, shot, window_size};
 [dependencies]
 maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.1.0", default-features = false, features = ["present"] }
 ```
+
+> **Note:** Cargo unifies feature flags across all binaries within a single Cargo package, so per-binary feature stripping (such as compiling a tray binary without `libcosmic`) only takes effect when the tray lives in its own Cargo package (for example, a separate `tray` member crate in a Cargo workspace).
 
 ## Local Development Workflow
 

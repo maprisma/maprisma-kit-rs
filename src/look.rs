@@ -16,136 +16,21 @@
 //! `cosmic::font::*` follow; [`keep_fonts`] at the top of `view` / `view_window` puts them back
 //! after libcosmic re-reads `CosmicTk` (it does at start and on every change of COSMIC's config).
 //!
-//! `MAPRISMA_DESKTOP=cosmic|kde|hyprland|other` overrides the desktop (tests, screenshots).
-//! `XDG_CURRENT_DESKTOP` decides; only without it (a process started outside the session's
-//! environment) the session's other marks do ([`desktop_in`]): `XDG_SESSION_DESKTOP` /
-//! `DESKTOP_SESSION`, then Hyprland's instance signature (only when its socket exists: a stale
-//! one stays in the systemd user environment after a Hyprland session), then Plasma's
-//! `KDE_FULL_SESSION`.
+//! Desktop detection is shared via [`crate::desktop`] and re-exported here for convenience.
 
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Desktop {
-    Cosmic,
-    Kde,
-    Hyprland,
-    Other,
-}
+pub use crate::desktop::{
+    Desktop, SessionHints, desktop, desktop_from, desktop_in, hyprland_socket_in, session_desktop,
+};
 
-pub fn desktop_from(forced: Option<&str>, current: &str) -> Desktop {
-    match forced.map(str::to_ascii_lowercase).as_deref() {
-        Some("cosmic") => return Desktop::Cosmic,
-        Some("kde") => return Desktop::Kde,
-        Some("hyprland") => return Desktop::Hyprland,
-        Some("other") => return Desktop::Other,
-        _ => {}
-    }
-    let names: Vec<String> = current.split(':').map(str::to_ascii_uppercase).collect();
-    if names.iter().any(|n| n == "COSMIC") {
-        Desktop::Cosmic
-    } else if names.iter().any(|n| n == "KDE") {
-        Desktop::Kde
-    } else if names.iter().any(|n| n == "HYPRLAND") {
-        Desktop::Hyprland
-    } else {
-        Desktop::Other
-    }
-}
-
-/// The session's other marks, asked only when `XDG_CURRENT_DESKTOP` is unset or empty (a
-/// service or wrapper that dropped it).
-#[derive(Debug, Clone, Default)]
-pub struct SessionHints {
-    /// `XDG_SESSION_DESKTOP` and `DESKTOP_SESSION` joined with ':' (names or session-file paths).
-    pub session: String,
-    /// `HYPRLAND_INSTANCE_SIGNATURE` is set and that instance's socket exists ([`hyprland_socket_in`]).
-    pub hyprland_socket: bool,
-    /// Plasma's `KDE_FULL_SESSION` is `"true"`.
-    pub kde_full_session: bool,
-}
-
-/// The desktop from the session's name(s): `KDE`, `plasma`, `plasmawayland.desktop`, `COSMIC`,
-/// `hyprland-uwsm` …; `Other` when none is known.
-pub fn session_desktop(session: &str) -> Desktop {
-    for name in session.split(':') {
-        let name = name
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches(".desktop")
-            .to_ascii_lowercase();
-        if name == "cosmic" || name.starts_with("cosmic-") {
-            return Desktop::Cosmic;
-        } else if name == "kde" || name.starts_with("plasma") {
-            return Desktop::Kde;
-        } else if name.starts_with("hyprland") {
-            return Desktop::Hyprland;
-        }
-    }
-    Desktop::Other
-}
-
-/// `MAPRISMA_DESKTOP` (when it names a desktop), else `XDG_CURRENT_DESKTOP`, else the session's
-/// other marks.
-pub fn desktop_in(forced: Option<&str>, current: &str, hints: &SessionHints) -> Desktop {
-    let forced_valid = forced
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|f| matches!(f.as_str(), "cosmic" | "kde" | "hyprland" | "other"));
-    if forced_valid || !current.trim().is_empty() {
-        return desktop_from(forced, current);
-    }
-    match session_desktop(&hints.session) {
-        Desktop::Other => {}
-        found => return found,
-    }
-    if hints.hyprland_socket {
-        Desktop::Hyprland
-    } else if hints.kde_full_session {
-        Desktop::Kde
-    } else {
-        Desktop::Other
-    }
-}
-
-/// Whether Hyprland instance `signature` has its socket under `runtime_dir`
-/// (`$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock`). A signature that isn't a plain name is not.
-pub fn hyprland_socket_in(runtime_dir: &Path, signature: &str) -> bool {
-    let signature = signature.trim();
-    !signature.is_empty()
-        && signature
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        && !signature.starts_with('.')
-        && runtime_dir.join("hypr").join(signature).join(".socket.sock").exists()
-}
-
-pub fn desktop() -> Desktop {
-    // Unit tests never read the session's files or ask hyprctl.
-    if cfg!(test) {
-        return Desktop::Other;
-    }
-    let var = |name: &str| std::env::var(name).unwrap_or_default();
-    let forced = std::env::var("MAPRISMA_DESKTOP").ok();
-    let current = var("XDG_CURRENT_DESKTOP");
-    if !current.trim().is_empty() {
-        // The usual case: no session marks, no file system.
-        return desktop_from(forced.as_deref(), &current);
-    }
-    let runtime = var("XDG_RUNTIME_DIR");
-    desktop_in(
-        forced.as_deref(),
-        &current,
-        &SessionHints {
-            session: format!("{}:{}", var("XDG_SESSION_DESKTOP"), var("DESKTOP_SESSION")),
-            hyprland_socket: !runtime.is_empty()
-                && hyprland_socket_in(Path::new(&runtime), &var("HYPRLAND_INSTANCE_SIGNATURE")),
-            kde_full_session: var("KDE_FULL_SESSION").trim().eq_ignore_ascii_case("true"),
-        },
-    )
-}
+const CMD_TIMEOUT: Duration = Duration::from_secs(2);
+const HYPRCTL_MAX_BYTES: usize = 64 * 1024;
+const GSETTINGS_MAX_BYTES: usize = 4 * 1024;
 
 /// The desktop's colours as RGB; a missing one keeps libcosmic's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -173,14 +58,24 @@ fn luminance([r, g, b]: [u8; 3]) -> f32 {
     (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
 }
 
+/// Reads a small regular file safely: opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, checks
+/// `fstat` (`File::metadata`) on the opened descriptor, and reads at most `max` bytes.
 fn read_small(path: &Path, max: u64) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max {
         return None;
     }
-    std::fs::read(path)
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn home() -> PathBuf {
@@ -278,13 +173,13 @@ pub fn read_palette(desktop: Desktop) -> Option<Palette> {
 pub fn read_window_radius(desktop: Desktop) -> Option<f32> {
     match desktop {
         Desktop::Hyprland => {
-            let out = std::process::Command::new("hyprctl")
-                .args(["-j", "getoption", "decoration:rounding"])
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()?;
-            let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+            let stdout = crate::cmd::run_bounded(
+                "hyprctl",
+                &["-j", "getoption", "decoration:rounding"],
+                CMD_TIMEOUT,
+                HYPRCTL_MAX_BYTES,
+            )?;
+            let v: serde_json::Value = serde_json::from_slice(&stdout).ok()?;
             v["int"]
                 .as_i64()
                 .filter(|r| (0..=64).contains(r))
@@ -362,15 +257,13 @@ pub fn fonts_in(
 }
 
 fn gsettings(key: &str) -> Option<String> {
-    let out = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", key])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let stdout = crate::cmd::run_bounded(
+        "gsettings",
+        &["get", "org.gnome.desktop.interface", key],
+        CMD_TIMEOUT,
+        GSETTINGS_MAX_BYTES,
+    )?;
+    Some(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// The running desktop's `(interface, monospace)` font families, read now; `(None, None)` on
@@ -521,10 +414,10 @@ struct State {
 static STATE: RwLock<Option<State>> = RwLock::new(None);
 
 /// Clears cached global desktop-look state. Intended for isolating unit tests.
+#[doc(hidden)]
 pub fn reset_for_tests() {
-    if let Ok(mut state) = STATE.write() {
-        *state = None;
-    }
+    let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
+    *state = None;
 }
 
 /// Reads the desktop's look again now; `true` when it changed.
@@ -535,41 +428,48 @@ pub fn reload() -> bool {
     let radius = read_window_radius(d);
     let fonts = desktop_fonts();
     let scale = read_text_scale();
-    let Ok(mut state) = STATE.write() else {
-        return false;
+
+    // Snapshot previous theme inputs under a short read lock so theme_from runs lock-free.
+    let reused_theme = {
+        let guard = STATE.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|s| {
+            (s.palette == palette && s.radius == radius)
+                .then(|| s.cached_theme.clone())
+                .flatten()
+        })
     };
-    let theme_changed = state
-        .as_ref()
-        .is_none_or(|s| s.palette != palette || s.radius != radius);
-    let changed = theme_changed
-        || state
-            .as_ref()
-            .is_none_or(|s| s.fonts != fonts || s.scale != scale);
-    let cached_theme = if theme_changed {
-        palette.as_ref().map(|p| theme_from(p, radius))
-    } else {
-        state.as_ref().and_then(|s| s.cached_theme.clone())
+    let cached_theme = match (&palette, reused_theme) {
+        (Some(_), Some(cached)) => Some(cached),
+        (Some(p), None) => Some(theme_from(p, radius)),
+        (None, _) => None,
     };
-    *state = Some(State {
-        palette,
-        radius,
-        fonts,
-        read: now,
-        radius_read: now,
-        scale,
-        cached_theme,
-    });
-    drop(state);
+
+    let changed = {
+        let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
+        let changed = state.as_ref().is_none_or(|s| {
+            s.palette != palette || s.radius != radius || s.fonts != fonts || s.scale != scale
+        });
+        *state = Some(State {
+            palette,
+            radius,
+            fonts,
+            read: now,
+            radius_read: now,
+            scale,
+            cached_theme,
+        });
+        changed
+    };
     keep_fonts();
     changed
 }
 
 /// Cheaply reports whether [`refresh`] is due (never spawns processes or reads files).
 pub fn is_refresh_due() -> bool {
-    STATE
-        .read()
-        .ok()
-        .and_then(|s| s.as_ref().map(|s| s.read.elapsed().as_secs() >= 5))
+    let guard = STATE.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .map(|s| s.read.elapsed().as_secs() >= 5)
         .unwrap_or(true)
 }
 
@@ -578,54 +478,90 @@ pub fn is_refresh_due() -> bool {
 /// changed.
 pub fn refresh() -> bool {
     let d = desktop();
-    // The read lock ends with this statement: reload() below takes the write lock (a guard held
-    // through a `match` would deadlock when nothing was read yet).
-    let ages = STATE.read().ok().and_then(|s| {
-        s.as_ref().map(|s| {
+    // Snapshot ages and previous theme inputs under a short read lock so all I/O, subprocesses,
+    // and `theme_from` construction happen outside any lock.
+    let snapshot = {
+        let guard = STATE.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|s| {
             (
                 s.read.elapsed().as_secs() >= 5,
                 s.radius_read.elapsed().as_secs() >= 30,
+                s.palette.clone(),
+                s.radius,
             )
         })
-    });
-    let Some((due, radius_due)) = ages else {
+    };
+    let Some((due, radius_due, prev_palette, prev_radius)) = snapshot else {
         return reload();
     };
     if !due {
         return false;
     }
+
     let palette = read_palette(d);
     let scale = read_text_scale();
-    let radius = if radius_due {
+    let radius_and_fonts = if radius_due {
         Some((read_window_radius(d), desktop_fonts()))
     } else {
         None
     };
-    let Ok(mut guard) = STATE.write() else {
-        return false;
+
+    let target_radius = radius_and_fonts
+        .as_ref()
+        .map(|(r, _)| *r)
+        .unwrap_or(prev_radius);
+    let mut prebuilt = if palette != prev_palette || target_radius != prev_radius {
+        Some((
+            target_radius,
+            palette.as_ref().map(|p| theme_from(p, target_radius)),
+        ))
+    } else {
+        None
     };
-    let Some(state) = guard.as_mut() else {
-        return false;
+
+    let (changed, fonts_changed) = loop {
+        let mut guard = STATE.write().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else {
+            drop(guard);
+            return reload();
+        };
+        let effective_radius = radius_and_fonts
+            .as_ref()
+            .map(|(r, _)| *r)
+            .unwrap_or(state.radius);
+        let theme_changed = state.palette != palette || state.radius != effective_radius;
+        if theme_changed {
+            let matches_prebuilt = prebuilt
+                .as_ref()
+                .is_some_and(|(built_r, _)| *built_r == effective_radius);
+            if !matches_prebuilt {
+                drop(guard);
+                prebuilt = Some((
+                    effective_radius,
+                    palette.as_ref().map(|p| theme_from(p, effective_radius)),
+                ));
+                continue;
+            }
+        }
+
+        let mut changed = theme_changed || state.scale != scale;
+        state.palette = palette;
+        state.scale = scale;
+        state.read = std::time::Instant::now();
+        let mut fonts_changed = false;
+        if let Some((radius, fonts)) = radius_and_fonts {
+            changed |= state.radius != radius;
+            fonts_changed = state.fonts != fonts;
+            state.radius = radius;
+            state.fonts = fonts;
+            state.radius_read = state.read;
+        }
+        if theme_changed && let Some((_, built)) = prebuilt {
+            state.cached_theme = built;
+        }
+        break (changed, fonts_changed);
     };
-    let mut theme_changed = state.palette != palette;
-    let mut changed = theme_changed || state.scale != scale;
-    state.palette = palette;
-    state.scale = scale;
-    state.read = std::time::Instant::now();
-    let mut fonts_changed = false;
-    if let Some((radius, fonts)) = radius {
-        let radius_changed = state.radius != radius;
-        theme_changed |= radius_changed;
-        changed |= radius_changed;
-        fonts_changed = state.fonts != fonts;
-        state.radius = radius;
-        state.fonts = fonts;
-        state.radius_read = state.read;
-    }
-    if theme_changed {
-        state.cached_theme = state.palette.as_ref().map(|p| theme_from(p, state.radius));
-    }
-    drop(guard);
+
     if fonts_changed {
         keep_fonts();
     }
@@ -633,11 +569,20 @@ pub fn refresh() -> bool {
 }
 
 fn with_state<T>(f: impl FnOnce(&State) -> T) -> T {
-    if STATE.read().map(|s| s.is_none()).unwrap_or(true) {
+    let needs_init = STATE.read().unwrap_or_else(|e| e.into_inner()).is_none();
+    if needs_init {
         reload();
     }
-    let state = STATE.read().expect("look state");
-    f(state.as_ref().expect("look state loaded"))
+    let guard = STATE.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.as_ref() {
+        return f(state);
+    }
+    drop(guard);
+    reload();
+    let guard = STATE.read().unwrap_or_else(|e| e.into_inner());
+    f(guard
+        .as_ref()
+        .expect("look state initialized by reload"))
 }
 
 /// GTK's `text-scaling-factor` (`"1.25"`), clamped to `0.5..=3.0`; anything else `1.0`.
@@ -661,14 +606,7 @@ fn read_text_scale() -> f32 {
     if let Ok(v) = std::env::var("MAPRISMA_TEXT_SCALE") {
         return parse_text_scale(&v);
     }
-    std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "text-scaling-factor"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map_or(1.0, |o| parse_text_scale(&String::from_utf8_lossy(&o.stdout)))
+    gsettings("text-scaling-factor").map_or(1.0, |s| parse_text_scale(&s))
 }
 
 /// How much a Maprisma window zooms to follow the desktop's text size (`corners::set_app_theme`
@@ -706,6 +644,9 @@ pub(crate) static STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn desktops() {
@@ -718,71 +659,26 @@ mod tests {
     }
 
     #[test]
-    fn desktop_without_xdg_current_desktop() {
-        let none = SessionHints::default();
-        let hints = |s: &str, h: bool, k: bool| SessionHints {
-            session: s.into(),
-            hyprland_socket: h,
-            kde_full_session: k,
-        };
-        // XDG_CURRENT_DESKTOP set: the marks are not asked (a stale Hyprland socket included).
-        assert_eq!(desktop_in(None, "KDE", &hints("", true, false)), Desktop::Kde);
-        assert_eq!(
-            desktop_in(None, "COSMIC", &hints("hyprland", true, false)),
-            Desktop::Cosmic
-        );
-        assert_eq!(
-            desktop_in(None, "ubuntu:GNOME", &hints("KDE", false, true)),
-            Desktop::Other
-        );
-        // Unset or empty: the session's marks.
-        assert_eq!(desktop_in(None, "", &none), Desktop::Other);
-        assert_eq!(desktop_in(None, "", &hints("KDE:plasma", false, false)), Desktop::Kde);
-        assert_eq!(
-            desktop_in(
-                None,
-                " ",
-                &hints(":/usr/share/wayland-sessions/plasmawayland.desktop", false, false)
-            ),
-            Desktop::Kde
-        );
-        assert_eq!(
-            desktop_in(None, "", &hints("hyprland:hyprland-uwsm", false, false)),
-            Desktop::Hyprland
-        );
-        assert_eq!(
-            desktop_in(None, "", &hints("COSMIC:cosmic", false, false)),
-            Desktop::Cosmic
-        );
-        assert_eq!(desktop_in(None, "", &hints(":", true, false)), Desktop::Hyprland);
-        assert_eq!(desktop_in(None, "", &hints(":", false, true)), Desktop::Kde);
-        assert_eq!(desktop_in(None, "", &hints("gnome:gnome", false, false)), Desktop::Other);
-        // MAPRISMA_DESKTOP still wins, "other" too; a bogus one is ignored.
-        assert_eq!(desktop_in(Some("other"), "", &hints("KDE", true, true)), Desktop::Other);
-        assert_eq!(
-            desktop_in(Some("cosmic"), "", &hints("KDE", false, false)),
-            Desktop::Cosmic
-        );
-        assert_eq!(
-            desktop_in(Some("bogus"), "", &hints("", true, false)),
-            Desktop::Hyprland
-        );
-        assert_eq!(desktop_in(Some("kde"), "Hyprland", &none), Desktop::Kde);
-    }
-
-    #[test]
-    fn hyprland_only_with_its_socket() {
-        let dir = std::env::temp_dir().join(format!("look-hypr-{}", std::process::id()));
+    fn read_small_is_bounded_nofollow_and_nonblocking() {
+        let dir = std::env::temp_dir().join(format!("look-read-small-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("hypr/live_1")).unwrap();
-        std::fs::write(dir.join("hypr/live_1/.socket.sock"), b"").unwrap();
-        std::fs::create_dir_all(dir.join("hypr/stale_2")).unwrap();
-        assert!(hyprland_socket_in(&dir, "live_1"));
-        assert!(!hyprland_socket_in(&dir, "stale_2"), "signature left over, no socket");
-        assert!(!hyprland_socket_in(&dir, "gone_3"));
-        assert!(!hyprland_socket_in(&dir, ""));
-        assert!(!hyprland_socket_in(&dir, "../hypr/live_1"));
-        assert!(!hyprland_socket_in(&dir, ".."));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ok = dir.join("ok.txt");
+        std::fs::write(&ok, "hello").unwrap();
+        assert_eq!(read_small(&ok, 5).as_deref(), Some("hello"));
+        assert_eq!(read_small(&ok, 4), None, "over size limit must return None");
+
+        let link = dir.join("link.txt");
+        symlink(&ok, &link).unwrap();
+        assert_eq!(read_small(&link, 64), None, "symlinks must not be followed");
+
+        let fifo = dir.join("fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_small(&fifo, 64), None, "FIFOs must not block or succeed");
+
+        assert_eq!(read_small(&dir, 64), None, "directories must be rejected");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

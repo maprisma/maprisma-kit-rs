@@ -2,8 +2,10 @@
 //!
 //! Modules are feature-gated so tray binaries and lightweight tools only compile what they need:
 //!
-//! - [`look`] (`look`): Desktop detection (COSMIC, Hyprland, KDE, other), colour palettes,
-//!   desktop interface/monospace fonts, window corner radius, text scaling, and cached themes.
+//! - [`desktop`] *(always available, std-only)*: Unified desktop environment detection (COSMIC,
+//!   Hyprland, KDE, other) and live Hyprland socket validation.
+//! - [`look`] (`look`): Desktop colour palettes, interface/monospace fonts, window corner radius,
+//!   text scaling, and cached themes.
 //! - [`corners`] (`corners`): Settings › Corners presets (`"desktop"`, `"slight"`, `"rounded"`,
 //!   `"square"`), cached sizes/themes, and `libcosmic` widget/app theming helpers.
 //! - [`window_size`] (`window-size`): Window size clamping, JSON persistence, resize debouncing,
@@ -16,6 +18,9 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+#[cfg(any(feature = "look", feature = "window-size"))]
+pub(crate) mod cmd;
+pub mod desktop;
 #[cfg(feature = "corners")]
 pub mod corners;
 #[cfg(feature = "look")]
@@ -40,6 +45,8 @@ pub struct AppInfo {
     /// Optional explicit filename prefix for screenshots. When `None`, derived from `name`.
     pub file_prefix: Option<Cow<'static, str>>,
     /// Optional override for the base pictures directory instead of XDG `user-dirs.dirs` / `~/Pictures`.
+    /// Must be an absolute path; non-absolute overrides are rejected by [`shot::save_picture_for`]
+    /// and [`shot::save_note_for`], and ignored by [`shot::pictures_dir_for`].
     pub pictures_dir_override: Option<PathBuf>,
 }
 

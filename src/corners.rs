@@ -220,23 +220,16 @@ struct CachedTheme {
 static THEME_CACHE: RwLock<Option<CachedTheme>> = RwLock::new(None);
 
 /// Clears all cached global corner and system-theme state. Intended for isolating unit tests.
+#[doc(hidden)]
 pub fn reset_for_tests() {
-    if let Ok(mut s) = SYSTEM.write() {
-        *s = None;
-    }
-    if let Ok(mut r) = SYSTEM_RADIUS.write() {
-        *r = None;
-    }
-    if let Ok(mut c) = THEME_CACHE.write() {
-        *c = None;
-    }
-    if let Ok(mut cur) = CURRENT.write() {
-        *cur = CurrentState {
-            setting: "desktop",
-            look_radius: None,
-            sizes: None,
-        };
-    }
+    *SYSTEM.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *SYSTEM_RADIUS.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *THEME_CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = CurrentState {
+        setting: "desktop",
+        look_radius: None,
+        sizes: None,
+    };
 }
 
 fn radii_eq(
