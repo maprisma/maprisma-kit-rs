@@ -1,0 +1,41 @@
+[package]
+name = "maprisma-kit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared desktop look, corner radii, window size/position persistence, safe F12 screenshots, and tray window presentation for Maprisma Rust apps"
+repository = "https://github.com/maprisma/maprisma-kit-rs"
+
+[features]
+default = ["look", "corners", "window-size", "shot", "shot-ui", "present"]
+# Desktop theme, palette, fonts, window radius, and text scaling outside COSMIC.
+look = ["dep:libcosmic", "dep:serde_json"]
+# Corner radius presets and theme application wired to `look`.
+corners = ["look"]
+# Window size & Hyprland position persistence helpers.
+window-size = ["dep:serde_json"]
+# Safe F12 PNG screenshot and optional note file persistence (no libcosmic required).
+shot = ["dep:libc", "dep:png"]
+# libcosmic keyboard shortcut helper (`is_shot_key`) and note overlay widget for `shot`.
+shot-ui = ["shot", "dep:libcosmic"]
+# Raise / un-minimize the open window on Hyprland and KDE from a tray helper.
+present = ["dep:zbus", "dep:tokio"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+png = { version = "0.18", optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["process", "time"], optional = true }
+zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
+
+[dependencies.libcosmic]
+# Exact Maprisma libcosmic fork/rev used across the Maprisma Rust app family so Cargo unifies
+# a single libcosmic instance in downstream Cargo.lock files.
+git = "https://github.com/maprisma/libcosmic"
+rev = "40d534c5d5a463cc473e0c9f01ad2da068b11bcd"
+default-features = false
+features = ["multi-window", "tokio", "winit"]
+optional = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
