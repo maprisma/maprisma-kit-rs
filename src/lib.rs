@@ -14,6 +14,8 @@
 //!   screenshot and optional `.txt` note saving, plus optional `libcosmic` shortcut & overlay UI.
 //! - [`present`] (`present`): Raises and un-minimizes an already-open Wayland window on Hyprland
 //!   or KDE from a tray helper.
+//! - [`voice`] (`voice`): Shared `maprisma-voice` discovery, status queries, dictation event
+//!   sessions, and perceptual microphone level / 5-bar waveform helpers.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -29,6 +31,8 @@ pub mod look;
 pub mod present;
 #[cfg(feature = "shot")]
 pub mod shot;
+#[cfg(feature = "voice")]
+pub mod voice;
 #[cfg(feature = "window-size")]
 pub mod window_size;
 

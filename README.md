@@ -15,6 +15,7 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 | `shot` *(default)* | `maprisma_kit::shot` | `libc`, `png` | Safe F12 PNG screenshot and optional `.txt` note persistence (`0700` private dir, `O_NOFOLLOW`, `O_EXCL`, `0600`, `fsync`, `AlreadyExists` retry, bounded `user-dirs.dirs` read, premultiplied-alpha PNG encoding), parameterized by `AppInfo` and `ShotLabels`. |
 | `shot-ui` *(default)* | `maprisma_kit::shot` | `shot`, `libcosmic` | `is_shot_key` F12 shortcut matcher and `note_overlay` widget builder using caller-supplied `ShotLabels` and callbacks (no hardcoded translations). |
 | `present` *(default)* | `maprisma_kit::present` | `zbus`, `tokio` | Raises and un-minimizes an already-open Wayland window on Hyprland (`hyprctl`) or KDE (one-off KWin script over D-Bus) from a tray helper. |
+| `voice` *(default)* | `maprisma_kit::voice` | `serde_json`, `tokio` | Shared `maprisma-voice` discovery, bounded `status --json` queries, `dictate --events` streaming sessions, and perceptual mic level / 5-bar waveform helpers. |
 
 `maprisma_kit::AppInfo` lets callers pass app identity (`id`, `name`, optional `file_prefix`, optional absolute `pictures_dir_override`) explicitly.
 
@@ -24,11 +25,11 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 
 ```toml
 [dependencies]
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.1.0" }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.2.0" }
 ```
 
 ```rust
-use maprisma_kit::{AppInfo, corners, desktop, look, present, shot, window_size};
+use maprisma_kit::{AppInfo, corners, desktop, look, present, shot, voice, window_size};
 ```
 
 ### COSMIC theme updates (`corners::system_theme_update`)
@@ -51,7 +52,7 @@ On COSMIC, `corners` caches the system desktop corner radius (`SYSTEM_RADIUS`) a
 
 ```toml
 [dependencies]
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.1.0", default-features = false, features = ["present"] }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.2.0", default-features = false, features = ["present"] }
 ```
 
 > **Note:** Cargo unifies feature flags across all binaries within a single Cargo package, so per-binary feature stripping (such as compiling a tray binary without `libcosmic`) only takes effect when the tray lives in its own Cargo package (for example, a separate `tray` member crate in a Cargo workspace).
