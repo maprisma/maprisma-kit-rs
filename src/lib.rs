@@ -2,6 +2,8 @@
 //!
 //! Modules are feature-gated so tray binaries and lightweight tools only compile what they need:
 //!
+//! - [`cmd`] *(always available, std-only)*: Bounded, timed synchronous subprocess execution and
+//!   streaming file-output helpers.
 //! - [`desktop`] *(always available, std-only)*: Unified desktop environment detection (COSMIC,
 //!   Hyprland, KDE, other) and live Hyprland socket validation.
 //! - [`look`] (`look`): Desktop colour palettes, interface/monospace fonts, window corner radius,
@@ -16,12 +18,15 @@
 //!   or KDE from a tray helper.
 //! - [`voice`] (`voice`): Shared `maprisma-voice` discovery, status queries, dictation event
 //!   sessions, and perceptual microphone level / 5-bar waveform helpers.
+//! - [`update`] (`update`): Shared self-update, desktop compatibility ("Update needed"), and
+//!   atomic AppImage replacement without `libcosmic` or third-party TLS stacks.
+//! - [`update_ui`] (`update-ui`): `libcosmic` header badge, menu, settings section, and progress
+//!   view for [`update`].
 
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-#[cfg(any(feature = "look", feature = "window-size"))]
-pub(crate) mod cmd;
+pub mod cmd;
 pub mod desktop;
 #[cfg(feature = "corners")]
 pub mod corners;
@@ -31,6 +36,10 @@ pub mod look;
 pub mod present;
 #[cfg(feature = "shot")]
 pub mod shot;
+#[cfg(feature = "update")]
+pub mod update;
+#[cfg(feature = "update-ui")]
+pub mod update_ui;
 #[cfg(feature = "voice")]
 pub mod voice;
 #[cfg(feature = "window-size")]
