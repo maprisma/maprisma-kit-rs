@@ -62,9 +62,15 @@ fn luminance([r, g, b]: [u8; 3]) -> f32 {
 /// Reads a small regular file safely: opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, checks
 /// `fstat` (`File::metadata`) on the opened descriptor, and reads at most `max` bytes.
 fn read_small(path: &Path, max: u64) -> Option<String> {
+    read_small_with(path, max, libc::O_NOFOLLOW)
+}
+
+/// [`read_small`] with extra open `flags` (`O_NOFOLLOW`, or none to follow links); the
+/// non-blocking open, regular-file check and size cap always apply.
+fn read_small_with(path: &Path, max: u64, flags: libc::c_int) -> Option<String> {
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(flags | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -583,10 +589,15 @@ fn dconf_db() -> PathBuf {
             &xdg("XDG_CONFIG_HOME", ".config"),
             backend.as_deref(),
             profile.as_deref(),
-            |p| read_small(p, 64 * 1024),
+            read_profile,
         )
     })
     .clone()
+}
+
+/// A dconf profile file (small; links followed, as on NixOS or in dotfile setups).
+fn read_profile(path: &Path) -> Option<String> {
+    read_small_with(path, 64 * 1024, 0)
 }
 
 /// [`dconf_db`] for `config` (`$XDG_CONFIG_HOME`), `GSETTINGS_BACKEND` and `DCONF_PROFILE`:
@@ -1337,6 +1348,31 @@ mod tests {
         assert_eq!(gsettings_db_in(config, None, Some("missing"), none), config.join("dconf/user"));
         let abs = |p: &Path| (p == Path::new("/opt/p")).then(|| "user-db:mine".to_string());
         assert_eq!(gsettings_db_in(config, None, Some("/opt/p"), abs), config.join("dconf/mine"));
+    }
+
+    #[test]
+    fn dconf_profile_behind_a_symlink() {
+        let fx = Fixture::new("dconf-profile");
+        let real = fx.dir.join("profile-real");
+        std::fs::write(&real, "user-db:work\nsystem-db:site\n").unwrap();
+        let link = fx.dir.join("profile");
+        symlink(&real, &link).unwrap();
+        assert_eq!(
+            gsettings_db_in(Path::new("/c"), None, link.to_str(), read_profile),
+            Path::new("/c/dconf/work")
+        );
+        // Still only small regular files, and never blocking on a FIFO.
+        let fifo = fx.dir.join("fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_profile(&fifo), None);
+        let fifo_link = fx.dir.join("fifo-link");
+        symlink(&fifo, &fifo_link).unwrap();
+        assert_eq!(read_profile(&fifo_link), None);
+        assert_eq!(read_profile(&fx.dir), None);
+        let big = fx.dir.join("big");
+        std::fs::write(&big, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert_eq!(read_profile(&big), None);
     }
 
     #[test]

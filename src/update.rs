@@ -1088,14 +1088,14 @@ fn libs_may_have_changed() -> bool {
     let Ok(db) = std::fs::metadata(PACMAN_LOCAL_DB).and_then(|m| m.modified()) else {
         return true;
     };
-    let (Some(start_ticks), Ok(proc_stat)) = (
-        process_start_ticks(),
+    let (Some((start_ticks, first_btime)), Ok(proc_stat)) = (
+        start_ticks_and_btime(),
         std::fs::read_to_string("/proc/stat"),
     ) else {
         return true;
     };
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    libs_may_have_changed_at(db, start_ticks, &proc_stat, ticks)
+    libs_may_have_changed_at(db, start_ticks, first_btime, &proc_stat, ticks)
 }
 
 /// Slack when comparing the package database's mtime with the start (clock granularity, small
@@ -1103,17 +1103,22 @@ fn libs_may_have_changed() -> bool {
 const START_SLACK: Duration = Duration::from_secs(60);
 
 /// `db_mtime` (wall clock) against the process start, which is `start_ticks` after boot. The boot
-/// time (`btime` in `proc_stat`) is read fresh for every check: it moves whenever the wall clock
-/// is stepped (NTP after boot, RTC drift), and the start must be in the same wall-clock frame as
-/// the mtime. `true` when unknown.
+/// time (`btime`) moves whenever the wall clock is stepped (NTP after boot, RTC drift), so the
+/// start is placed with the earlier of `first_btime` (read at the first check) and the fresh one
+/// in `proc_stat`: an upgrade is never hidden by a clock step in either direction (at worst `ldd`
+/// runs once too often). `true` when unknown.
 fn libs_may_have_changed_at(
     db_mtime: SystemTime,
     start_ticks: u64,
+    first_btime: u64,
     proc_stat: &str,
     ticks: libc::c_long,
 ) -> bool {
     match (parse_btime(proc_stat), u64::try_from(ticks).ok().filter(|t| *t > 0)) {
-        (Some(btime), Some(ticks)) => match start_time(start_ticks, btime, ticks) {
+        // The earlier of the two frames: a backward step lowers the fresh btime, a forward step
+        // after an upgrade raises it (the mtime stays in the old frame); either way the start
+        // must not look later than it was.
+        (Some(btime), Some(ticks)) => match start_time(start_ticks, btime.min(first_btime), ticks) {
             Some(started) => package_db_changed_since(db_mtime, started),
             None => true,
         },
@@ -1126,11 +1131,15 @@ fn package_db_changed_since(db_mtime: SystemTime, started: SystemTime) -> bool {
     db_mtime + START_SLACK >= started
 }
 
-/// This process's start in clock ticks after boot (`/proc/self/stat` field 22); it never
-/// changes, so it is read once.
-fn process_start_ticks() -> Option<u64> {
-    static START: OnceLock<Option<u64>> = OnceLock::new();
-    *START.get_or_init(|| parse_start_ticks(&std::fs::read_to_string("/proc/self/stat").ok()?))
+/// This process's start in clock ticks after boot (`/proc/self/stat` field 22) and the boot time
+/// (`btime`) as first read; both are read once.
+fn start_ticks_and_btime() -> Option<(u64, u64)> {
+    static START: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *START.get_or_init(|| {
+        let ticks = parse_start_ticks(&std::fs::read_to_string("/proc/self/stat").ok()?)?;
+        let btime = parse_btime(&std::fs::read_to_string("/proc/stat").ok()?)?;
+        Some((ticks, btime))
+    })
 }
 
 fn parse_start_ticks(self_stat: &str) -> Option<u64> {
@@ -4253,15 +4262,15 @@ mod tests {
             start_time(250, 1000, 100),
             Some(UNIX_EPOCH + Duration::from_millis(1_002_500))
         );
-        assert!(process_start_ticks().is_some());
+        assert!(start_ticks_and_btime().is_some());
 
         let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
         // Unknowns run ldd.
-        assert!(libs_may_have_changed_at(at(0), 250, "cpu 1\n", 100));
-        assert!(libs_may_have_changed_at(at(0), 250, "btime 1000\n", 0));
+        assert!(libs_may_have_changed_at(at(0), 250, 1000, "cpu 1\n", 100));
+        assert!(libs_may_have_changed_at(at(0), 250, 1000, "btime 1000\n", 0));
         // Started 2.5 s after a boot at 1000; nothing installed since.
-        assert!(!libs_may_have_changed_at(at(500), 250, "btime 1000\n", 100));
-        assert!(libs_may_have_changed_at(at(2000), 250, "btime 1000\n", 100));
+        assert!(!libs_may_have_changed_at(at(500), 250, 1000, "btime 1000\n", 100));
+        assert!(libs_may_have_changed_at(at(2000), 250, 1000, "btime 1000\n", 100));
     }
 
     #[test]
@@ -4276,10 +4285,25 @@ mod tests {
         let cached_start = start_time(start_ticks, 100_000, ticks).unwrap();
         assert!(!package_db_changed_since(upgrade, cached_start));
         // With btime read at check time the upgrade is after the start.
-        assert!(libs_may_have_changed_at(upgrade, start_ticks, "btime 99400\n", 100));
+        assert!(libs_may_have_changed_at(upgrade, start_ticks, 100_000, "btime 99400\n", 100));
         // And a database older than the start (same frame) still skips it.
         let before = UNIX_EPOCH + Duration::from_secs(99_400 + 1000 - 3600);
-        assert!(!libs_may_have_changed_at(before, start_ticks, "btime 99400\n", 100));
+        assert!(!libs_may_have_changed_at(before, start_ticks, 100_000, "btime 99400\n", 100));
+
+        // Forward step: the clock was 10 minutes slow at the start (btime 100 000), an upgrade
+        // 5 minutes later got mtime 100 000 + 1000 + 300 = 101 300, then NTP stepped the clock
+        // forward 10 minutes (btime now 100 600). A start from the fresh btime alone (101 600)
+        // would put the upgrade before it.
+        let upgrade = UNIX_EPOCH + Duration::from_secs(101_300);
+        assert!(!package_db_changed_since(
+            upgrade,
+            start_time(start_ticks, 100_600, ticks).unwrap()
+        ));
+        assert!(libs_may_have_changed_at(upgrade, start_ticks, 100_000, "btime 100600\n", 100));
+        // Still skipped when nothing was installed after the start, whichever way the clock went.
+        let before = UNIX_EPOCH + Duration::from_secs(100_000 + 1000 - 3600);
+        assert!(!libs_may_have_changed_at(before, start_ticks, 100_000, "btime 100600\n", 100));
+        assert!(!libs_may_have_changed_at(before, start_ticks, 100_000, "btime 99400\n", 100));
     }
 
     #[test]
