@@ -94,7 +94,12 @@ static STARTUP_LOOP_GUARD_ONCE: OnceLock<bool> = OnceLock::new();
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn process_start() -> (Instant, i64) {
-    *PROCESS_START.get_or_init(|| (Instant::now(), now_unix()))
+    *PROCESS_START.get_or_init(|| {
+        // Capture the boot time as seen near start, so a clock step before the first compat
+        // check cannot hide a later package upgrade from the `ldd` gate.
+        let _ = start_ticks_and_btime();
+        (Instant::now(), now_unix())
+    })
 }
 
 // ------------------------------------------------------------------ Public types
@@ -3222,6 +3227,7 @@ fn fetch_github_latest(
 
 /// Loads the last cached [`Status`] for `app` instantaneously (no network, no probes).
 pub fn load_status(app: &UpdateApp) -> Status {
+    let _ = process_start();
     load_status_in(app, &UpdatePaths::default_user(), &InstallEnv::from_process())
 }
 
