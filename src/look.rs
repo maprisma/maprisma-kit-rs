@@ -22,7 +22,8 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub use crate::desktop::{
     Desktop, SessionHints, desktop, desktop_from, desktop_in, hyprland_socket_in, session_desktop,
@@ -70,7 +71,8 @@ fn read_small(path: &Path, max: u64) -> Option<String> {
     if !meta.is_file() || meta.len() > max {
         return None;
     }
-    let mut buf = Vec::new();
+    // Sized from `fstat` (the file may still grow by a little; `take` bounds it).
+    let mut buf = Vec::with_capacity(meta.len().saturating_add(1) as usize);
     file.take(max.saturating_add(1)).read_to_end(&mut buf).ok()?;
     if buf.len() as u64 > max {
         return None;
@@ -115,42 +117,81 @@ pub fn shell_palette(text: &str) -> Palette {
     }
 }
 
-fn ini(text: &str, group: &str, key: &str) -> Option<String> {
-    let (mut current, mut found) = (None::<&str>, None);
+/// The `kdeglobals` keys Maprisma reads, as `(group, key)`.
+const KDE_KEYS: [(&str, &str); 10] = [
+    ("General", "AccentColor"),
+    ("Colors:View", "DecorationFocus"),
+    ("Colors:Selection", "BackgroundNormal"),
+    ("Colors:Window", "BackgroundNormal"),
+    ("Colors:Window", "ForegroundNormal"),
+    ("Colors:View", "ForegroundNegative"),
+    ("Colors:View", "ForegroundNeutral"),
+    ("Colors:View", "ForegroundPositive"),
+    ("General", "font"),
+    ("General", "fixed"),
+];
+
+/// The values of `keys` in INI `text`, all in one pass over the text (the last one of a key wins,
+/// as before).
+fn ini_many<'t, const N: usize>(text: &'t str, keys: &[(&str, &str); N]) -> [Option<&'t str>; N] {
+    let mut found = [None; N];
+    let mut current: Option<&str> = None;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') && line.ends_with(']') {
             current = Some(&line[1..line.len() - 1]);
-        } else if current == Some(group)
-            && let Some((k, v)) = line.split_once('=')
-            && k.trim() == key
-        {
-            found = Some(v.trim().to_string());
+            continue;
+        }
+        let Some(group) = current else {
+            continue;
+        };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        for (slot, (g, key)) in found.iter_mut().zip(keys.iter()) {
+            if *g == group && *key == k {
+                *slot = Some(v.trim());
+            }
         }
     }
     found
 }
 
-fn kde_color(value: Option<String>) -> Option<[u8; 3]> {
-    let parts: Vec<Option<u8>> = value?.split(',').map(|v| v.trim().parse::<u8>().ok()).collect();
-    if (parts.len() != 3 && parts.len() != 4) || parts.iter().any(Option::is_none) {
-        return None;
+fn kde_color(value: Option<&str>) -> Option<[u8; 3]> {
+    let mut parts = [0u8; 4];
+    let mut count = 0;
+    for v in value?.split(',') {
+        if count == 4 {
+            return None;
+        }
+        parts[count] = v.trim().parse::<u8>().ok()?;
+        count += 1;
     }
-    Some([parts[0]?, parts[1]?, parts[2]?])
+    (count == 3 || count == 4).then_some([parts[0], parts[1], parts[2]])
+}
+
+/// Plasma's palette and `(interface, fixed)` font families from `kdeglobals`, parsed in one pass
+/// (what [`kde_palette`] and [`kde_fonts`] give, together).
+pub fn kde_look(text: &str) -> (Palette, FontPair) {
+    let [accent, focus, selection, bg, fg, negative, neutral, positive, font, fixed] =
+        ini_many(text, &KDE_KEYS);
+    let palette = Palette {
+        accent: kde_color(accent)
+            .or_else(|| kde_color(focus))
+            .or_else(|| kde_color(selection)),
+        background: kde_color(bg),
+        foreground: kde_color(fg),
+        red: kde_color(negative),
+        yellow: kde_color(neutral),
+        green: kde_color(positive),
+    };
+    let family = |v: Option<&str>| v.and_then(|v| v.split(',').next().map(str::to_string));
+    (palette, (family(font), family(fixed)))
 }
 
 /// Plasma's `kdeglobals` (as Maprisma Manager reads it).
 pub fn kde_palette(text: &str) -> Palette {
-    let c = |group: &str, key: &str| kde_color(ini(text, group, key));
-    Palette {
-        accent: c("General", "AccentColor")
-            .or_else(|| c("Colors:View", "DecorationFocus"))
-            .or_else(|| c("Colors:Selection", "BackgroundNormal")),
-        background: c("Colors:Window", "BackgroundNormal"),
-        foreground: c("Colors:Window", "ForegroundNormal"),
-        red: c("Colors:View", "ForegroundNegative"),
-        yellow: c("Colors:View", "ForegroundNeutral"),
-        green: c("Colors:View", "ForegroundPositive"),
-    }
+    kde_look(text).0
 }
 
 /// The desktop's palette, `None` on COSMIC (libcosmic has it) and where nothing is known.
@@ -172,22 +213,54 @@ pub fn read_palette(desktop: Desktop) -> Option<Palette> {
 /// The windows' corner radius where libcosmic doesn't know it: Hyprland's rounding, KDE's 8.
 pub fn read_window_radius(desktop: Desktop) -> Option<f32> {
     match desktop {
-        Desktop::Hyprland => {
+        Desktop::Hyprland => hyprland_rounding_socket().or_else(|| {
             let stdout = crate::cmd::run_bounded(
                 "hyprctl",
                 &["-j", "getoption", "decoration:rounding"],
                 CMD_TIMEOUT,
                 HYPRCTL_MAX_BYTES,
             )?;
-            let v: serde_json::Value = serde_json::from_slice(&stdout).ok()?;
-            v["int"]
-                .as_i64()
-                .filter(|r| (0..=64).contains(r))
-                .map(|r| r as f32)
-        }
+            parse_rounding(&stdout)
+        }),
         Desktop::Kde => Some(8.0),
         Desktop::Cosmic | Desktop::Other => None,
     }
+}
+
+/// `getoption decoration:rounding` JSON (`{"int": 10, ...}`) as a radius, `0..=64` only.
+fn parse_rounding(json: &[u8]) -> Option<f32> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    v["int"]
+        .as_i64()
+        .filter(|r| (0..=64).contains(r))
+        .map(|r| r as f32)
+}
+
+/// Hyprland's rounding straight from its request socket (what `hyprctl` does, without a process);
+/// `None` when the socket isn't there or the answer is unusable (then `hyprctl` is asked).
+fn hyprland_rounding_socket() -> Option<f32> {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let runtime = Path::new(&runtime);
+    if !runtime.is_absolute() || !crate::desktop::hyprland_socket_in(runtime, &signature) {
+        return None;
+    }
+    let path = runtime.join("hypr").join(&signature).join(".socket.sock");
+    let mut stream = UnixStream::connect(path).ok()?;
+    stream.set_read_timeout(Some(CMD_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(CMD_TIMEOUT)).ok()?;
+    stream.write_all(b"j/getoption decoration:rounding").ok()?;
+    let mut buf = Vec::new();
+    stream
+        .take(HYPRCTL_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > HYPRCTL_MAX_BYTES {
+        return None;
+    }
+    parse_rounding(&buf)
 }
 
 /// The desktop's `(interface, monospace)` font families; each `None` where libcosmic's is right
@@ -222,10 +295,7 @@ pub fn gsettings_family(out: &str) -> Option<String> {
 /// Plasma's interface and fixed families from `kdeglobals` (the first comma field of
 /// `[General] font` / `fixed`).
 pub fn kde_fonts(text: &str) -> FontPair {
-    let family = |key: &str| {
-        ini(text, "General", key).and_then(|v| v.split(',').next().map(str::to_string))
-    };
-    (family("font"), family("fixed"))
+    kde_look(text).1
 }
 
 fn clean_family(family: Option<String>) -> Option<String> {
@@ -320,27 +390,31 @@ pub fn mono_font() -> cosmic::font::Font {
 /// are known); nothing is written to disk. Cheap when they are in already: called at start and at
 /// the top of every `view` / `view_window`.
 pub fn keep_fonts() {
-    let (ui, mono) = with_state(|s| s.fonts.clone());
-    if ui.is_none() && mono.is_none() {
-        return;
-    }
-    let differs = |tk: &cosmic::config::CosmicTk| {
-        ui.as_ref().is_some_and(|f| tk.interface_font.family != *f)
-            || mono.as_ref().is_some_and(|f| tk.monospace_font.family != *f)
-    };
-    if !cosmic::config::COSMIC_TK
-        .read()
-        .map(|tk| differs(&tk))
-        .unwrap_or(false)
-    {
-        return;
-    }
-    if let Ok(mut tk) = cosmic::config::COSMIC_TK.write() {
-        if let Some(f) = &ui {
-            tk.interface_font.family = f.clone();
+    // Compare in place under the read locks; clone the families only when they must go in.
+    let wanted = with_state(|s| {
+        let (ui, mono) = (&s.fonts.0, &s.fonts.1);
+        if ui.is_none() && mono.is_none() {
+            return None;
         }
-        if let Some(f) = &mono {
-            tk.monospace_font.family = f.clone();
+        let differs = |tk: &cosmic::config::CosmicTk| {
+            ui.as_ref().is_some_and(|f| tk.interface_font.family != *f)
+                || mono.as_ref().is_some_and(|f| tk.monospace_font.family != *f)
+        };
+        cosmic::config::COSMIC_TK
+            .read()
+            .map(|tk| differs(&tk))
+            .unwrap_or(false)
+            .then(|| (ui.clone(), mono.clone()))
+    });
+    let Some((ui, mono)) = wanted else {
+        return;
+    };
+    if let Ok(mut tk) = cosmic::config::COSMIC_TK.write() {
+        if let Some(f) = ui {
+            tk.interface_font.family = f;
+        }
+        if let Some(f) = mono {
+            tk.monospace_font.family = f;
         }
     }
 }
@@ -399,16 +473,229 @@ pub fn theme_from(palette: &Palette, radius: Option<f32>) -> cosmic::Theme {
     theme
 }
 
+/// How often [`refresh`] looks at the desktop (cheap `stat` calls only, see [`is_refresh_due`]).
+const CHECK_EVERY: Duration = Duration::from_secs(5);
+/// Hyprland's rounding is asked at most this often (no file tells when it changes).
+const RADIUS_EVERY: Duration = Duration::from_secs(30);
+/// A file whose stamp looks unchanged is read again after this long anyway (coarse timestamps).
+const SAFETY_EVERY: Duration = Duration::from_secs(60);
+
+/// What tells one version of a file from the next: device, inode (an atomic replace), size and
+/// modification / change times (nanoseconds). `None` stamps a missing file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some(FileStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime: (m.mtime(), m.mtime_nsec()),
+        ctime: (m.ctime(), m.ctime_nsec()),
+    })
+}
+
+/// When a source was last read and the stamp of its file then.
+#[derive(Debug, Clone, Copy, Default)]
+struct Probe {
+    stamp: Option<FileStamp>,
+    read_at: Option<Instant>,
+}
+
+impl Probe {
+    /// Read again: never read, the file's stamp changed, or `safety` passed since the last read.
+    fn due(&self, stamp: Option<FileStamp>, now: Instant, safety: Duration) -> bool {
+        match self.read_at {
+            None => true,
+            Some(at) => stamp != self.stamp || now.saturating_duration_since(at) >= safety,
+        }
+    }
+
+    fn read(stamp: Option<FileStamp>, now: Instant) -> Self {
+        Self {
+            stamp,
+            read_at: Some(now),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Probes {
+    /// The colour file (`scheme.json` on Hyprland, `kdeglobals` on KDE; KDE's fonts too).
+    colour: Probe,
+    /// The dconf database: GTK's text size everywhere, the fonts on Hyprland and others.
+    dconf: Probe,
+    radius_at: Option<Instant>,
+}
+
+/// Where a refresh reads from (the live desktop, or files and fakes in tests).
+struct Sources<'a> {
+    colour_file: Option<PathBuf>,
+    dconf_db: PathBuf,
+    /// Raw `gsettings get org.gnome.desktop.interface <key>` output.
+    gsettings: &'a dyn Fn(&str) -> Option<String>,
+    radius: &'a dyn Fn() -> Option<f32>,
+    /// Whether to take the fonts (not in unit tests, where libcosmic's stay).
+    fonts: bool,
+    /// `MAPRISMA_TEXT_SCALE` (off-screen checks set the text size without touching the desktop).
+    scale_override: Option<f32>,
+}
+
+/// The colour file for `desktop`, if it has one.
+fn colour_file(desktop: Desktop) -> Option<PathBuf> {
+    match desktop {
+        Desktop::Hyprland => {
+            Some(xdg("XDG_STATE_HOME", ".local/state").join("maprisma-shell/scheme.json"))
+        }
+        Desktop::Kde => Some(xdg("XDG_CONFIG_HOME", ".config").join("kdeglobals")),
+        Desktop::Cosmic | Desktop::Other => None,
+    }
+}
+
+/// dconf's user database (`$XDG_CONFIG_HOME/dconf/user`): dconf replaces it on every change of a
+/// GSettings key, so its stamp tells when `gsettings` is worth asking.
+fn dconf_db() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config").join("dconf/user")
+}
+
+fn live_gsettings(key: &str) -> Option<String> {
+    if cfg!(test) { None } else { gsettings(key) }
+}
+
+/// What one refresh read; each part `None` when it wasn't due.
+#[derive(Debug, Default, Clone)]
+struct Sample {
+    /// The colour file's stamp, its palette, and (KDE) its fonts.
+    colour: Option<(Option<FileStamp>, Option<Palette>, Option<FontPair>)>,
+    /// The dconf database's stamp, the text scale, and (Hyprland and others) the fonts.
+    dconf: Option<(Option<FileStamp>, f32, Option<FontPair>)>,
+    radius: Option<Option<f32>>,
+}
+
+/// Reads what is due for `desktop` given the last reads in `probes`: a colour file only when its
+/// stamp changed, `gsettings` only when dconf's database did (or after [`SAFETY_EVERY`]),
+/// Hyprland's rounding every [`RADIUS_EVERY`].
+fn sample(desktop: Desktop, probes: &Probes, src: &Sources<'_>, now: Instant) -> Sample {
+    let mut out = Sample::default();
+
+    let colour_stamp = src.colour_file.as_deref().and_then(file_stamp);
+    if probes.colour.due(colour_stamp, now, SAFETY_EVERY) {
+        let text = src.colour_file.as_deref().and_then(|path| {
+            let max = if desktop == Desktop::Kde { 1024 * 1024 } else { 256 * 1024 };
+            read_small(path, max)
+        });
+        let (palette, fonts) = match (desktop, text) {
+            (Desktop::Kde, Some(t)) => {
+                let (p, (ui, mono)) = kde_look(&t);
+                (p, Some((clean_family(ui), clean_family(mono))))
+            }
+            (Desktop::Kde, None) => (Palette::default(), Some((None, None))),
+            (Desktop::Hyprland, Some(t)) => (shell_palette(&t), None),
+            _ => (Palette::default(), None),
+        };
+        let fonts = fonts.filter(|_| src.fonts);
+        out.colour = Some((colour_stamp, (!palette.is_empty()).then_some(palette), fonts));
+    }
+
+    let dconf_stamp = file_stamp(&src.dconf_db);
+    if probes.dconf.due(dconf_stamp, now, SAFETY_EVERY) {
+        let scale = match src.scale_override {
+            Some(scale) => scale,
+            None => (src.gsettings)("text-scaling-factor").map_or(1.0, |s| parse_text_scale(&s)),
+        };
+        let fonts = match desktop {
+            Desktop::Hyprland | Desktop::Other if src.fonts => {
+                let family = |key: &str| (src.gsettings)(key).as_deref().and_then(gsettings_family);
+                Some((
+                    clean_family(family("font-name")),
+                    clean_family(family("monospace-font-name")),
+                ))
+            }
+            Desktop::Cosmic if src.fonts => Some((None, None)),
+            _ => None,
+        };
+        out.dconf = Some((dconf_stamp, scale, fonts));
+    }
+
+    if probes
+        .radius_at
+        .is_none_or(|at| now.saturating_duration_since(at) >= RADIUS_EVERY)
+    {
+        out.radius = Some((src.radius)());
+    }
+    out
+}
+
+/// [`sample`] of the running desktop and its live sources.
+fn live_sample(probes: &Probes, now: Instant) -> Sample {
+    let d = desktop();
+    let radius = move || read_window_radius(d);
+    let src = Sources {
+        colour_file: colour_file(d),
+        dconf_db: dconf_db(),
+        gsettings: &live_gsettings,
+        radius: &radius,
+        fonts: !cfg!(test),
+        scale_override: if cfg!(test) {
+            Some(1.0)
+        } else {
+            std::env::var("MAPRISMA_TEXT_SCALE").ok().map(|v| parse_text_scale(&v))
+        },
+    };
+    sample(d, probes, &src, now)
+}
+
 struct State {
     palette: Option<Palette>,
     radius: Option<f32>,
     fonts: FontPair,
-    read: std::time::Instant,
-    radius_read: std::time::Instant,
+    /// When [`refresh`] last looked (see [`is_refresh_due`]).
+    read: Instant,
+    probes: Probes,
     /// The desktop's text size as a factor (see [`text_scale`]).
     scale: f32,
     /// Cached libcosmic theme built from `(palette, radius)` (rebuilt only when they change).
     cached_theme: Option<cosmic::Theme>,
+}
+
+impl State {
+    /// Takes `s` in; `(changed, fonts_changed)`. The theme is not touched.
+    fn apply(&mut self, s: Sample, now: Instant) -> (bool, bool) {
+        let (mut changed, mut fonts_changed) = (false, false);
+        self.read = now;
+        if let Some((stamp, palette, fonts)) = s.colour {
+            self.probes.colour = Probe::read(stamp, now);
+            changed |= self.palette != palette;
+            self.palette = palette;
+            if let Some(fonts) = fonts {
+                fonts_changed |= self.fonts != fonts;
+                self.fonts = fonts;
+            }
+        }
+        if let Some((stamp, scale, fonts)) = s.dconf {
+            self.probes.dconf = Probe::read(stamp, now);
+            changed |= self.scale != scale;
+            self.scale = scale;
+            if let Some(fonts) = fonts {
+                fonts_changed |= self.fonts != fonts;
+                self.fonts = fonts;
+            }
+        }
+        if let Some(radius) = s.radius {
+            self.probes.radius_at = Some(now);
+            changed |= self.radius != radius;
+            self.radius = radius;
+        }
+        (changed, fonts_changed)
+    }
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
@@ -420,44 +707,46 @@ pub fn reset_for_tests() {
     *state = None;
 }
 
-/// Reads the desktop's look again now; `true` when it changed.
+/// Reads the desktop's look again now (everything, whatever the stamps say); `true` when it
+/// changed.
 pub fn reload() -> bool {
-    let d = desktop();
-    let now = std::time::Instant::now();
-    let palette = read_palette(d);
-    let radius = read_window_radius(d);
-    let fonts = desktop_fonts();
-    let scale = read_text_scale();
+    let now = Instant::now();
+    let sample = live_sample(&Probes::default(), now);
+    let mut fresh = State {
+        palette: None,
+        radius: None,
+        fonts: (None, None),
+        read: now,
+        probes: Probes::default(),
+        scale: 1.0,
+        cached_theme: None,
+    };
+    fresh.apply(sample, now);
 
-    // Snapshot previous theme inputs under a short read lock so theme_from runs lock-free.
+    // Reuse the previous theme when its inputs are the same, so theme_from runs lock-free.
     let reused_theme = {
         let guard = STATE.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().and_then(|s| {
-            (s.palette == palette && s.radius == radius)
+            (s.palette == fresh.palette && s.radius == fresh.radius)
                 .then(|| s.cached_theme.clone())
                 .flatten()
         })
     };
-    let cached_theme = match (&palette, reused_theme) {
+    fresh.cached_theme = match (&fresh.palette, reused_theme) {
         (Some(_), Some(cached)) => Some(cached),
-        (Some(p), None) => Some(theme_from(p, radius)),
+        (Some(p), None) => Some(theme_from(p, fresh.radius)),
         (None, _) => None,
     };
 
     let changed = {
         let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
         let changed = state.as_ref().is_none_or(|s| {
-            s.palette != palette || s.radius != radius || s.fonts != fonts || s.scale != scale
+            s.palette != fresh.palette
+                || s.radius != fresh.radius
+                || s.fonts != fresh.fonts
+                || s.scale != fresh.scale
         });
-        *state = Some(State {
-            palette,
-            radius,
-            fonts,
-            read: now,
-            radius_read: now,
-            scale,
-            cached_theme,
-        });
+        *state = Some(fresh);
         changed
     };
     keep_fonts();
@@ -469,103 +758,132 @@ pub fn is_refresh_due() -> bool {
     let guard = STATE.read().unwrap_or_else(|e| e.into_inner());
     guard
         .as_ref()
-        .map(|s| s.read.elapsed().as_secs() >= 5)
+        .map(|s| s.read.elapsed() >= CHECK_EVERY)
         .unwrap_or(true)
 }
 
-/// [`reload`] for a periodic tick (where the app re-reads its settings): the colour files at most
-/// every 5 s, Hyprland's rounding and the fonts (processes) every 30 s; `true` when something
-/// changed.
+/// [`reload`] for a periodic tick (where the app re-reads its settings); `true` when something
+/// changed. Cheap: every 5 s it `stat`s the colour file and dconf's database and reads only what
+/// changed (`gsettings` only when dconf's database did, or once a minute); Hyprland's rounding
+/// every 30 s. It still does blocking I/O on the calling thread, so apps should prefer
+/// [`refresh_task`] / [`refresh_async`], which run it on a background thread.
 pub fn refresh() -> bool {
-    let d = desktop();
-    // Snapshot ages and previous theme inputs under a short read lock so all I/O, subprocesses,
-    // and `theme_from` construction happen outside any lock.
+    // Snapshot the probes under a short read lock so all I/O, subprocesses, and `theme_from`
+    // happen outside any lock.
     let snapshot = {
         let guard = STATE.read().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|s| {
-            (
-                s.read.elapsed().as_secs() >= 5,
-                s.radius_read.elapsed().as_secs() >= 30,
-                s.palette.clone(),
-                s.radius,
-            )
-        })
+        guard
+            .as_ref()
+            .map(|s| (s.read.elapsed() >= CHECK_EVERY, s.probes, s.palette.clone(), s.radius))
     };
-    let Some((due, radius_due, prev_palette, prev_radius)) = snapshot else {
+    let Some((due, probes, prev_palette, prev_radius)) = snapshot else {
         return reload();
     };
     if !due {
         return false;
     }
 
-    let palette = read_palette(d);
-    let scale = read_text_scale();
-    let radius_and_fonts = if radius_due {
-        Some((read_window_radius(d), desktop_fonts()))
-    } else {
-        None
-    };
+    let now = Instant::now();
+    let sample = live_sample(&probes, now);
 
-    let target_radius = radius_and_fonts
+    // Prebuild the theme lock-free when its inputs change.
+    let target_palette = sample
+        .colour
         .as_ref()
-        .map(|(r, _)| *r)
-        .unwrap_or(prev_radius);
-    let mut prebuilt = if palette != prev_palette || target_radius != prev_radius {
-        Some((
-            target_radius,
-            palette.as_ref().map(|p| theme_from(p, target_radius)),
-        ))
-    } else {
-        None
-    };
+        .map_or(prev_palette.as_ref(), |(_, p, _)| p.as_ref());
+    let target_radius = sample.radius.unwrap_or(prev_radius);
+    let prebuilt = (target_palette != prev_palette.as_ref() || target_radius != prev_radius)
+        .then(|| {
+            (
+                target_palette.cloned(),
+                target_radius,
+                target_palette.map(|p| theme_from(p, target_radius)),
+            )
+        });
 
-    let (changed, fonts_changed) = loop {
+    let (changed, fonts_changed) = {
         let mut guard = STATE.write().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.as_mut() else {
             drop(guard);
             return reload();
         };
-        let effective_radius = radius_and_fonts
-            .as_ref()
-            .map(|(r, _)| *r)
-            .unwrap_or(state.radius);
-        let theme_changed = state.palette != palette || state.radius != effective_radius;
-        if theme_changed {
-            let matches_prebuilt = prebuilt
-                .as_ref()
-                .is_some_and(|(built_r, _)| *built_r == effective_radius);
-            if !matches_prebuilt {
-                drop(guard);
-                prebuilt = Some((
-                    effective_radius,
-                    palette.as_ref().map(|p| theme_from(p, effective_radius)),
-                ));
-                continue;
-            }
+        let before = (state.palette.clone(), state.radius);
+        let result = state.apply(sample, now);
+        if (state.palette.clone(), state.radius) != before {
+            state.cached_theme = match prebuilt {
+                Some((p, r, built)) if p == state.palette && r == state.radius => built,
+                // Another refresh got in between (rare): build it here.
+                _ => state.palette.as_ref().map(|p| theme_from(p, state.radius)),
+            };
         }
-
-        let mut changed = theme_changed || state.scale != scale;
-        state.palette = palette;
-        state.scale = scale;
-        state.read = std::time::Instant::now();
-        let mut fonts_changed = false;
-        if let Some((radius, fonts)) = radius_and_fonts {
-            changed |= state.radius != radius;
-            fonts_changed = state.fonts != fonts;
-            state.radius = radius;
-            state.fonts = fonts;
-            state.radius_read = state.read;
-        }
-        if theme_changed && let Some((_, built)) = prebuilt {
-            state.cached_theme = built;
-        }
-        break (changed, fonts_changed);
+        result
     };
 
     if fonts_changed {
         keep_fonts();
     }
     changed || fonts_changed
+}
+
+/// A refresh on a background thread is running (see [`refresh_task`]).
+static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`REFRESHING`] when the background refresh ends (also when it panics).
+struct RefreshingGuard;
+
+impl Drop for RefreshingGuard {
+    fn drop(&mut self) {
+        REFRESHING.store(false, Ordering::Release);
+    }
+}
+
+/// [`refresh`] on a dedicated background thread, so the UI thread never waits for a file or
+/// a process. Resolves to `true` when the look changed; `false` at once when another background
+/// refresh is still running. Use it with `cosmic::Task::perform`, or use [`refresh_task`].
+pub fn refresh_async() -> impl std::future::Future<Output = bool> + Send + 'static {
+    let receiver = if REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let (sender, receiver) = cosmic::iced::futures::channel::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("maprisma-look".into())
+            .spawn(move || {
+                let changed = {
+                    let _guard = RefreshingGuard;
+                    refresh()
+                };
+                let _ = sender.send(changed);
+            });
+        if spawned.is_err() {
+            REFRESHING.store(false, Ordering::Release);
+        }
+        spawned.ok().map(|_| receiver)
+    } else {
+        None
+    };
+    async move {
+        match receiver {
+            Some(r) => r.await.unwrap_or(false),
+            None => false,
+        }
+    }
+}
+
+/// A task for the app's periodic tick that runs [`refresh`] off the UI thread when it is due
+/// ([`is_refresh_due`]) and no other background refresh is running; then `done(changed)` comes
+/// back as a message. `Task::none()` when nothing is due. Works with the app's
+/// `cosmic::app::Task<Message>` directly (`Message: Into<cosmic::Action<Message>>`).
+pub fn refresh_task<M, Y>(done: impl FnOnce(bool) -> M + Send + 'static) -> cosmic::Task<Y>
+where
+    M: Into<Y> + Send + 'static,
+    Y: Send + 'static,
+{
+    if !is_refresh_due() || REFRESHING.load(Ordering::Acquire) {
+        return cosmic::Task::none();
+    }
+    let refresh = refresh_async();
+    cosmic::task::future(async move { done(refresh.await) })
 }
 
 fn with_state<T>(f: impl FnOnce(&State) -> T) -> T {
@@ -594,19 +912,6 @@ pub fn parse_text_scale(value: &str) -> f32 {
         .ok()
         .filter(|f| f.is_finite() && *f > 0.0)
         .map_or(1.0, |f| f.clamp(0.5, 3.0))
-}
-
-/// The desktop's text size, read with the colours (every 5 s): GTK's `text-scaling-factor`, which
-/// Maprisma Display's "Text size" sets on every desktop (GNOME's own setting too). Not in tests.
-fn read_text_scale() -> f32 {
-    if cfg!(test) {
-        return 1.0;
-    }
-    // Off-screen checks set it without touching the desktop.
-    if let Ok(v) = std::env::var("MAPRISMA_TEXT_SCALE") {
-        return parse_text_scale(&v);
-    }
-    gsettings("text-scaling-factor").map_or(1.0, |s| parse_text_scale(&s))
 }
 
 /// How much a Maprisma window zooms to follow the desktop's text size (`corners::set_app_theme`
@@ -718,6 +1023,216 @@ mod tests {
     }
 
     #[test]
+    fn kdeglobals_in_one_pass() {
+        let text = "[General]\nAccentColor=1,2,3\nfont=Inter,10,-1\nfixed=Fira Code,9\n\
+                    [Colors:Window]\nBackgroundNormal=239,240,241\nForegroundNormal=35,38,41\n\
+                    [Colors:View]\nForegroundNegative=218,68,83\nForegroundNeutral=246,116,0\n\
+                    ForegroundPositive=39,174,96,255\n[Colors:Window]\n BackgroundNormal = 10,20,30 \n\
+                    [WM]\nfont=Other,10\n";
+        let (palette, fonts) = kde_look(text);
+        assert_eq!(palette.accent, Some([1, 2, 3]));
+        // A key repeated later (also in a repeated group) wins, as before.
+        assert_eq!(palette.background, Some([10, 20, 30]));
+        assert_eq!(palette.foreground, Some([35, 38, 41]));
+        assert_eq!(palette.yellow, Some([246, 116, 0]));
+        assert_eq!(palette.green, Some([39, 174, 96]));
+        assert_eq!(fonts, (Some("Inter".into()), Some("Fira Code".into())));
+        assert_eq!(palette, kde_palette(text));
+        assert_eq!(fonts, kde_fonts(text));
+        assert_eq!(kde_color(Some("1,2,3,4,5")), None);
+        assert_eq!(kde_color(Some("1,2")), None);
+        assert_eq!(kde_color(Some("")), None);
+        assert_eq!(kde_color(Some(" 1, 2 ,3")), Some([1, 2, 3]));
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        colour: PathBuf,
+        dconf: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("look-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("dconf")).unwrap();
+            Self {
+                colour: dir.join("kdeglobals"),
+                dconf: dir.join("dconf/user"),
+                dir,
+            }
+        }
+
+        /// Replaces `path` atomically (as dconf and Maprisma Theme do).
+        fn replace(&self, path: &Path, text: &str) {
+            let tmp = self.dir.join("tmp");
+            std::fs::write(&tmp, text).unwrap();
+            std::fs::rename(&tmp, path).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Runs [`sample`] and takes it into `state` (as [`refresh`] does).
+    fn step(state: &mut State, d: Desktop, src: &Sources<'_>, now: Instant) -> (Sample, bool) {
+        let s = sample(d, &state.probes, src, now);
+        let summary = s.clone();
+        let (changed, fonts_changed) = state.apply(s, now);
+        (summary, changed || fonts_changed)
+    }
+
+    fn blank_state(now: Instant) -> State {
+        State {
+            palette: None,
+            radius: None,
+            fonts: (None, None),
+            read: now,
+            probes: Probes::default(),
+            scale: 1.0,
+            cached_theme: None,
+        }
+    }
+
+    #[test]
+    fn colour_file_read_only_when_its_stamp_changes() {
+        let fx = Fixture::new("colour-gate");
+        fx.replace(&fx.colour, "[Colors:Window]\nBackgroundNormal=239,240,241\n[General]\nfont=Inter,10\n");
+        let radius = || Some(8.0);
+        let src = Sources {
+            colour_file: Some(fx.colour.clone()),
+            dconf_db: fx.dconf.clone(),
+            gsettings: &|_| None,
+            radius: &radius,
+            fonts: true,
+            scale_override: None,
+        };
+        let t0 = Instant::now();
+        let mut state = blank_state(t0);
+        let (s, changed) = step(&mut state, Desktop::Kde, &src, t0);
+        assert!(s.colour.is_some() && changed);
+        assert_eq!(state.palette.as_ref().unwrap().background, Some([239, 240, 241]));
+        assert_eq!(state.fonts.0.as_deref(), Some("Inter"));
+
+        // Unchanged file: not read again within the safety interval.
+        let (s, changed) = step(&mut state, Desktop::Kde, &src, t0 + Duration::from_secs(5));
+        assert!(s.colour.is_none(), "unchanged colour file must not be re-read");
+        assert!(!changed);
+
+        // Replaced (new inode, other size): read at the next check.
+        fx.replace(&fx.colour, "[Colors:Window]\nBackgroundNormal=10,20,30\n[General]\nfont=Noto Sans,10\n");
+        let (s, changed) = step(&mut state, Desktop::Kde, &src, t0 + Duration::from_secs(10));
+        assert!(s.colour.is_some() && changed);
+        assert_eq!(state.palette.as_ref().unwrap().background, Some([10, 20, 30]));
+        assert_eq!(state.fonts.0.as_deref(), Some("Noto Sans"));
+
+        // Same content rewritten in place still changes mtime/ctime.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&fx.colour, "[Colors:Window]\nBackgroundNormal=10,20,31\n[General]\nfont=Noto Sans,10\n").unwrap();
+        let (s, _) = step(&mut state, Desktop::Kde, &src, t0 + Duration::from_secs(15));
+        assert!(s.colour.is_some(), "in-place rewrite must be noticed");
+
+        // After the safety interval it is read anyway.
+        let (s, _) = step(&mut state, Desktop::Kde, &src, t0 + Duration::from_secs(20));
+        assert!(s.colour.is_none());
+        let (s, _) = step(&mut state, Desktop::Kde, &src, t0 + Duration::from_secs(80));
+        assert!(s.colour.is_some(), "safety re-read");
+
+        // Removed: the palette goes.
+        std::fs::remove_file(&fx.colour).unwrap();
+        let (s, changed) = step(&mut state, Desktop::Kde, &src, t0 + Duration::from_secs(85));
+        assert!(s.colour.is_some() && changed);
+        assert_eq!(state.palette, None);
+    }
+
+    #[test]
+    fn gsettings_only_when_dconf_changes() {
+        let fx = Fixture::new("dconf-gate");
+        fx.replace(&fx.dconf, "db-1");
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let scale = std::cell::Cell::new("1.25");
+        let gsettings = |key: &str| {
+            calls.borrow_mut().push(key.to_string());
+            match key {
+                "text-scaling-factor" => Some(format!("{}\n", scale.get())),
+                "font-name" => Some("'Noto Sans 10'\n".into()),
+                "monospace-font-name" => Some("'Hack 10'\n".into()),
+                _ => None,
+            }
+        };
+        let radius = || Some(10.0);
+        let src = Sources {
+            colour_file: Some(fx.dir.join("scheme.json")),
+            dconf_db: fx.dconf.clone(),
+            gsettings: &gsettings,
+            radius: &radius,
+            fonts: true,
+            scale_override: None,
+        };
+        let t0 = Instant::now();
+        let mut state = blank_state(t0);
+        step(&mut state, Desktop::Hyprland, &src, t0);
+        assert_eq!(
+            *calls.borrow(),
+            ["text-scaling-factor", "font-name", "monospace-font-name"]
+        );
+        assert_eq!(state.scale, 1.25);
+        assert_eq!(state.fonts, (Some("Noto Sans".into()), Some("Hack".into())));
+        assert_eq!(state.radius, Some(10.0));
+
+        // Nothing changed: no process for 5 s ticks, until the safety interval.
+        for secs in [5, 10, 30, 55] {
+            let (s, _) = step(&mut state, Desktop::Hyprland, &src, t0 + Duration::from_secs(secs));
+            assert!(s.dconf.is_none(), "{secs}s: dconf unchanged, gsettings must not run");
+        }
+        assert_eq!(calls.borrow().len(), 3);
+        // The radius comes every 30 s (no file tells when it changes).
+        assert!(state.probes.radius_at.is_some_and(|at| at > t0));
+
+        // dconf replaced its database: asked again, change seen.
+        scale.set("1.5");
+        fx.replace(&fx.dconf, "db-2-longer");
+        let (s, changed) = step(&mut state, Desktop::Hyprland, &src, t0 + Duration::from_secs(58));
+        assert!(s.dconf.is_some() && changed);
+        assert_eq!(state.scale, 1.5);
+        assert_eq!(calls.borrow().len(), 6);
+
+        // KDE and COSMIC: the text size still comes from gsettings (Maprisma Display sets it
+        // everywhere), the fonts don't.
+        calls.borrow_mut().clear();
+        let mut kde = blank_state(t0);
+        step(&mut kde, Desktop::Kde, &src, t0);
+        let mut cosmic = blank_state(t0);
+        step(&mut cosmic, Desktop::Cosmic, &src, t0);
+        assert_eq!(*calls.borrow(), ["text-scaling-factor", "text-scaling-factor"]);
+        assert_eq!(kde.scale, 1.5);
+        assert_eq!(cosmic.scale, 1.5);
+
+        // No dconf database at all: only the safety interval asks.
+        calls.borrow_mut().clear();
+        let src = Sources {
+            dconf_db: fx.dir.join("missing"),
+            ..src
+        };
+        let mut st = blank_state(t0);
+        step(&mut st, Desktop::Cosmic, &src, t0);
+        step(&mut st, Desktop::Cosmic, &src, t0 + Duration::from_secs(30));
+        assert_eq!(calls.borrow().len(), 1);
+        step(&mut st, Desktop::Cosmic, &src, t0 + Duration::from_secs(61));
+        assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn rounding_json() {
+        assert_eq!(parse_rounding(br#"{"option":"decoration:rounding","int":10,"set":true}"#), Some(10.0));
+        assert_eq!(parse_rounding(br#"{"int":99}"#), None);
+        assert_eq!(parse_rounding(b"no"), None);
+    }
+
+    #[test]
     fn pango_sizes_dropped() {
         assert_eq!(pango_family("Noto Sans  10"), "Noto Sans");
         assert_eq!(pango_family("Hack, 10.5"), "Hack");
@@ -824,6 +1339,33 @@ mod tests {
         assert_eq!(parse_text_scale("0.1"), 0.5);
         assert_eq!(parse_text_scale("nonsense"), 1.0);
         assert_eq!(parse_text_scale("-2"), 1.0);
+    }
+
+    #[test]
+    fn refresh_off_thread() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_tests();
+        let caller = std::thread::current().id();
+        // The first refresh initialises the state on the background thread.
+        let _ = cosmic::iced::futures::executor::block_on(refresh_async());
+        assert!(STATE.read().unwrap().is_some());
+        assert!(!REFRESHING.load(Ordering::Acquire), "flag cleared after the run");
+        assert_eq!(std::thread::current().id(), caller);
+        // Not due right after: no change.
+        assert!(!cosmic::iced::futures::executor::block_on(refresh_async()));
+
+        // One at a time: while one runs, another resolves to `false` at once.
+        REFRESHING.store(true, Ordering::Release);
+        assert!(!cosmic::iced::futures::executor::block_on(refresh_async()));
+        REFRESHING.store(false, Ordering::Release);
+
+        // Fits an app's `cosmic::app::Task<Message>` as it is.
+        #[derive(Debug)]
+        enum Message {
+            LookRefreshed(#[allow(dead_code)] bool),
+        }
+        let _task: cosmic::app::Task<Message> = refresh_task(Message::LookRefreshed);
+        reset_for_tests();
     }
 
     #[test]

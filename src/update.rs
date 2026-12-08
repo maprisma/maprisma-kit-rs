@@ -1031,6 +1031,105 @@ pub fn evaluate_advisories(
     findings
 }
 
+/// Whether any advisory in `manifest` could produce a hit for `installed_apps` on `desktop`
+/// (whatever the installed packages): not resolved or draft, for this desktop, with a trigger
+/// package, and listing one of the apps. When `false`, [`evaluate_advisories`] returns nothing
+/// for any package set, so the `pacman -Q` probe can be skipped.
+pub fn advisories_may_match(
+    manifest: &Value,
+    desktop: &str,
+    installed_apps: &BTreeMap<String, String>,
+) -> bool {
+    let Some(raw_advisories) = manifest.get("advisories").and_then(Value::as_array) else {
+        return false;
+    };
+    let desktop_lower = desktop.trim().to_ascii_lowercase();
+    raw_advisories.iter().filter_map(Value::as_object).any(|obj| {
+        let status = opt_str(obj.get("status")).unwrap_or("investigating");
+        if status == "resolved" || status == "draft" {
+            return false;
+        }
+        let Some(raw_desktops) = obj.get("desktops").and_then(Value::as_array) else {
+            return false;
+        };
+        let mut desktops = raw_desktops.iter().filter_map(Value::as_str).peekable();
+        if desktops.peek().is_some()
+            && !desktops.any(|d| d.eq_ignore_ascii_case(&desktop_lower) || d.eq_ignore_ascii_case("all"))
+        {
+            return false;
+        }
+        if obj
+            .get("trigger")
+            .and_then(Value::as_object)
+            .and_then(|t| opt_str(t.get("package")))
+            .is_none()
+        {
+            return false;
+        }
+        obj.get("affected_apps")
+            .and_then(Value::as_array)
+            .is_some_and(|apps| {
+                apps.iter()
+                    .filter_map(|a| a.as_object().and_then(|o| opt_str(o.get("id"))))
+                    .any(|id| {
+                        installed_apps.contains_key(id)
+                            || installed_apps.contains_key(&id.to_ascii_lowercase())
+                    })
+            })
+    })
+}
+
+/// The pacman database of installed packages (its mtime changes on every install / removal).
+const PACMAN_LOCAL_DB: &str = "/var/lib/pacman/local";
+
+/// Whether a package may have been installed or removed since this process started (then a
+/// library it loaded may be gone, which `ldd` finds); `true` when either time is unknown.
+fn libs_may_have_changed() -> bool {
+    let Ok(db) = std::fs::metadata(PACMAN_LOCAL_DB).and_then(|m| m.modified()) else {
+        return true;
+    };
+    let Some(started) = process_start_time() else {
+        return true;
+    };
+    package_db_changed_since(db, started)
+}
+
+/// `db_mtime` is at or after `started` (with 2 s of slack for clock granularity).
+fn package_db_changed_since(db_mtime: SystemTime, started: SystemTime) -> bool {
+    db_mtime + Duration::from_secs(2) >= started
+}
+
+/// When this process started: boot time (`/proc/stat` `btime`) plus its start in clock ticks
+/// (`/proc/self/stat` field 22).
+fn process_start_time() -> Option<SystemTime> {
+    static START: OnceLock<Option<SystemTime>> = OnceLock::new();
+    *START.get_or_init(|| {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let boot = std::fs::read_to_string("/proc/stat").ok()?;
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        parse_process_start(&stat, &boot, ticks)
+    })
+}
+
+fn parse_process_start(self_stat: &str, proc_stat: &str, ticks: libc::c_long) -> Option<SystemTime> {
+    if ticks <= 0 {
+        return None;
+    }
+    // Fields after the `comm` (which may hold spaces and parentheses) start at field 3.
+    let after = &self_stat[self_stat.rfind(')')? + 1..];
+    let start_ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
+    let btime: u64 = proc_stat
+        .lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    let ticks = ticks as u64;
+    let since_boot = Duration::from_secs(start_ticks / ticks)
+        + Duration::from_nanos((start_ticks % ticks) * 1_000_000_000 / ticks);
+    UNIX_EPOCH.checked_add(Duration::from_secs(btime) + since_boot)
+}
+
 /// Computes the aggregate [`Compat`] state from advisory hits, `ldd` missing libs, and probe health.
 pub fn summarize_compat(
     hits: Vec<CompatHit>,
@@ -1443,6 +1542,15 @@ fn ensure_private_dir(path: &Path) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// The first buffer for reading a file of `size` bytes (by `fstat`) capped at `limit`: one byte
+/// more than it holds, so a file over the limit (or one that grew) shows.
+fn initial_read_len(size: u64, limit: usize) -> usize {
+    usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(limit)
+        .saturating_add(1)
+}
+
 /// Reads a regular file without following symlinks or blocking on FIFOs, capped at `limit` bytes.
 fn read_small_regular(path: &Path, limit: usize) -> Option<Vec<u8>> {
     let cname = cstring(path.as_os_str()).ok()?;
@@ -1462,9 +1570,22 @@ fn read_small_regular(path: &Path, limit: usize) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let mut data = vec![0u8; limit + 1];
+    // Sized from `fstat` (capped at the limit) and grown only if the file grows while read, so a
+    // big `limit` costs nothing for a small file.
+    let size = u64::try_from(st.st_size).unwrap_or(0);
+    if size > limit as u64 {
+        return None;
+    }
+    let mut data = vec![0u8; initial_read_len(size, limit)];
     let mut filled = 0usize;
-    while filled < data.len() {
+    loop {
+        if filled == data.len() {
+            if filled > limit {
+                break;
+            }
+            let next = filled.saturating_mul(2).max(64).min(limit.saturating_add(1));
+            data.resize(next, 0);
+        }
         let n = unsafe {
             libc::read(
                 fd.as_raw_fd(),
@@ -2305,12 +2426,36 @@ fn is_tmp_dir(dir: &Path) -> bool {
     false
 }
 
+/// How long a `PATH` scan for Maprisma Settings is trusted (it is installed rarely).
+const SETTINGS_SCAN_TTL: Duration = Duration::from_secs(60);
+
 fn has_maprisma_settings() -> bool {
     if cfg!(test) {
         return false;
     }
-    which_in_path("maprisma-settings-core").is_some()
-        || which_in_path("maprisma-settings").is_some()
+    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    cached_for(&CACHE, SETTINGS_SCAN_TTL, Instant::now(), || {
+        which_in_path("maprisma-settings-core").is_some()
+            || which_in_path("maprisma-settings").is_some()
+    })
+}
+
+/// `cache`'s value while younger than `ttl`, else `compute()` (stored with `now`).
+fn cached_for<T: Copy>(
+    cache: &std::sync::Mutex<Option<(Instant, T)>>,
+    ttl: Duration,
+    now: Instant,
+    compute: impl FnOnce() -> T,
+) -> T {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = *guard
+        && now.saturating_duration_since(at) < ttl
+    {
+        return value;
+    }
+    let value = compute();
+    *guard = Some((now, value));
+    value
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -3216,21 +3361,32 @@ pub fn check_in(
             Err(_) => (None, false),
         };
 
-        let (missing_libs, ldd_failed) = match probe_self_ldd() {
-            Ok(libs) => (libs, false),
-            Err(()) => (Vec::new(), true),
+        // The libraries this process loaded at start are all there; only a package change since
+        // then can have removed one, so `ldd` runs only when that may have happened.
+        let (missing_libs, ldd_failed) = if libs_may_have_changed() {
+            match probe_self_ldd() {
+                Ok(libs) => (libs, false),
+                Err(()) => (Vec::new(), true),
+            }
+        } else {
+            (Vec::new(), false)
         };
 
         let hits = if let Some(ref m) = manifest {
-            let pkgs = probe_pacman_packages(Some(m));
             let mut apps_map = BTreeMap::new();
             for cid in app.compat_ids() {
                 apps_map.insert(cid, app.version.to_string());
             }
             apps_map.insert(app.id.to_string(), app.version.to_string());
             let desk = desktop_name_str(desktop::desktop());
-            let lang = current_language_code();
-            evaluate_advisories(m, desk, &pkgs, &apps_map, &lang)
+            // `pacman -Q` only when some advisory could match this app at all.
+            if advisories_may_match(m, desk, &apps_map) {
+                let pkgs = probe_pacman_packages(Some(m));
+                let lang = current_language_code();
+                evaluate_advisories(m, desk, &pkgs, &apps_map, &lang)
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -3968,7 +4124,7 @@ pub fn open_url(url: &str) -> io::Result<()> {
             Ok(())
         });
     }
-    let _child = cmd.spawn()?;
+    spawn_reaped(&mut cmd)?;
     Ok(())
 }
 
@@ -3999,8 +4155,21 @@ pub fn launch_settings_update(app_id: &str) -> io::Result<()> {
             Ok(())
         });
     }
-    let _child = cmd.spawn()?;
+    spawn_reaped(&mut cmd)?;
     Ok(())
+}
+
+/// Spawns `cmd` and waits for it on a small background thread, so a finished child never stays
+/// a zombie while the app runs; the child's pid.
+fn spawn_reaped(cmd: &mut Command) -> io::Result<u32> {
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name("maprisma-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
 }
 
 // ------------------------------------------------------------------ Tests
@@ -4008,6 +4177,124 @@ pub fn launch_settings_update(app_id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compat_probes_skip_when_nothing_can_match() {
+        let manifest = json!({
+            "schema": 1,
+            "advisories": [
+                {"id": "a", "status": "investigating", "desktops": ["hyprland"],
+                 "trigger": {"package": "icu"}, "affected_apps": [{"id": "clipboard"}]},
+                {"id": "b", "status": "resolved", "desktops": [],
+                 "trigger": {"package": "icu"}, "affected_apps": [{"id": "llm-monitor"}]},
+                {"id": "c", "status": "investigating", "desktops": ["all"],
+                 "affected_apps": [{"id": "theme"}]},
+                {"id": "d", "status": "investigating", "desktops": [],
+                 "trigger": {"package": "mesa"}, "affected_apps": [{"id": "Launcher"}]}
+            ]
+        });
+        let apps = |id: &str| BTreeMap::from([(id.to_string(), "0.1.0".to_string())]);
+        assert!(advisories_may_match(&manifest, "hyprland", &apps("clipboard")));
+        assert!(!advisories_may_match(&manifest, "kde", &apps("clipboard")), "other desktop");
+        assert!(!advisories_may_match(&manifest, "kde", &apps("llm-monitor")), "resolved");
+        assert!(!advisories_may_match(&manifest, "kde", &apps("theme")), "no trigger");
+        assert!(advisories_may_match(&manifest, "cosmic", &apps("launcher")), "any desktop");
+        assert!(!advisories_may_match(&json!({"schema": 1}), "kde", &apps("clipboard")));
+        // Whenever it says no, evaluation finds nothing for any packages.
+        let pkgs = BTreeMap::from([
+            ("icu".to_string(), "77.1-1".to_string()),
+            ("mesa".to_string(), "26.3.1-5".to_string()),
+        ]);
+        for desk in ["hyprland", "kde", "cosmic"] {
+            for id in ["clipboard", "llm-monitor", "theme", "launcher", "other"] {
+                if !advisories_may_match(&manifest, desk, &apps(id)) {
+                    assert!(evaluate_advisories(&manifest, desk, &pkgs, &apps(id), "en").is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ldd_only_after_a_package_change() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(!package_db_changed_since(start - Duration::from_secs(3600), start));
+        assert!(package_db_changed_since(start + Duration::from_secs(60), start));
+        assert!(package_db_changed_since(start - Duration::from_secs(1), start), "slack");
+        let stat = "1234 (my (odd) app) S 1 1234 1234 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 250 0 0";
+        assert_eq!(
+            parse_process_start(stat, "cpu 1 2 3\nbtime 1000\n", 100),
+            Some(UNIX_EPOCH + Duration::from_millis(1_002_500))
+        );
+        assert_eq!(parse_process_start(stat, "cpu 1\n", 100), None);
+        assert_eq!(parse_process_start("garbage", "btime 1\n", 100), None);
+        assert!(process_start_time().is_some_and(|t| t <= SystemTime::now()));
+    }
+
+    #[test]
+    fn settings_scan_is_cached() {
+        let cache = std::sync::Mutex::new(None);
+        let calls = std::cell::Cell::new(0);
+        let now = Instant::now();
+        let scan = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        assert!(cached_for(&cache, Duration::from_secs(60), now, scan));
+        assert!(cached_for(&cache, Duration::from_secs(60), now + Duration::from_secs(30), scan));
+        assert_eq!(calls.get(), 1);
+        assert!(cached_for(&cache, Duration::from_secs(60), now + Duration::from_secs(61), scan));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn spawn_reaped_leaves_no_zombie() {
+        let pid = spawn_reaped(Command::new("true").stdin(Stdio::null())).unwrap();
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            // Gone from /proc once reaped; a zombie stays there in state `Z`.
+            match std::fs::read_to_string(&stat) {
+                Err(_) => break,
+                Ok(_) if std::time::Instant::now() >= deadline => {
+                    panic!("child {pid} was not reaped")
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    #[test]
+    fn read_small_regular_buffer_follows_file_size() {
+        assert_eq!(initial_read_len(5, 1024), 6);
+        assert_eq!(initial_read_len(0, 1024), 1);
+        assert_eq!(initial_read_len(4096, 1024), 1025);
+        assert_eq!(initial_read_len(u64::MAX, usize::MAX), usize::MAX);
+
+        let dir = std::env::temp_dir().join(format!(
+            "kit-read-small-{}-{}",
+            std::process::id(),
+            module_path!().replace("::", "-")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("small");
+        std::fs::write(&file, b"hello").unwrap();
+        // A huge limit must not allocate limit + 1 bytes up front (that overflows / aborts).
+        assert_eq!(
+            read_small_regular(&file, usize::MAX - 1).as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(read_small_regular(&file, 5).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(read_small_regular(&file, 4), None);
+        let empty = dir.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(read_small_regular(&empty, 64).as_deref(), Some(&b""[..]));
+        let big = dir.join("big");
+        std::fs::write(&big, vec![b'x'; 300]).unwrap();
+        assert_eq!(read_small_regular(&big, 300).map(|d| d.len()), Some(300));
+        assert_eq!(read_small_regular(&big, 299), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::os::unix::fs::symlink;
 
     const TEST_APP: UpdateApp = UpdateApp::new(
@@ -4804,7 +5091,16 @@ mod tests {
         let l2 = FileLock::try_exclusive(&lock_path).unwrap();
         assert!(l2.is_none(), "second lock must see EWOULDBLOCK");
         drop(l1);
-        let l3 = FileLock::try_exclusive(&lock_path).unwrap();
+        // A process spawned by a parallel test holds a copy of the descriptor between its fork
+        // and exec (`O_CLOEXEC` closes it only at exec), so the lock may linger for a moment.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let l3 = loop {
+            let l = FileLock::try_exclusive(&lock_path).unwrap();
+            if l.is_some() || Instant::now() >= deadline {
+                break l;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert!(l3.is_some());
         drop(l3);
 

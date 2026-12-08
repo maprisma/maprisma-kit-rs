@@ -102,6 +102,15 @@ fn config_home() -> PathBuf {
         .unwrap_or_else(|| home().join(".config"))
 }
 
+/// The first buffer for reading a file of `size` bytes (by `fstat`) capped at `limit`: one byte
+/// more than it holds, so a file over the limit (or one that grew) shows.
+fn initial_read_len(size: u64, limit: usize) -> usize {
+    usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(limit)
+        .saturating_add(1)
+}
+
 /// The bytes of a small regular file: opened without following a link and without blocking (a
 /// FIFO), checked with `fstat`, at most `limit` bytes; anything else is `None`.
 fn read_small_regular(path: &Path, limit: usize) -> Option<Vec<u8>> {
@@ -122,9 +131,22 @@ fn read_small_regular(path: &Path, limit: usize) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let mut data = vec![0u8; limit + 1];
-    let mut filled = 0;
-    while filled < data.len() {
+    // Sized from `fstat` (capped at the limit) and grown only if the file grows while read, so a
+    // big `limit` costs nothing for a small file.
+    let size = u64::try_from(info.st_size).unwrap_or(0);
+    if size > limit as u64 {
+        return None;
+    }
+    let mut data = vec![0u8; initial_read_len(size, limit)];
+    let mut filled = 0usize;
+    loop {
+        if filled == data.len() {
+            if filled > limit {
+                break;
+            }
+            let next = filled.saturating_mul(2).max(64).min(limit.saturating_add(1));
+            data.resize(next, 0);
+        }
         let n = unsafe {
             libc::read(
                 fd.as_raw_fd(),
@@ -749,6 +771,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_small_regular_buffer_follows_file_size() {
+        assert_eq!(initial_read_len(5, 1024), 6);
+        assert_eq!(initial_read_len(0, 1024), 1);
+        assert_eq!(initial_read_len(4096, 1024), 1025);
+        assert_eq!(initial_read_len(u64::MAX, usize::MAX), usize::MAX);
+
+        let dir = std::env::temp_dir().join(format!(
+            "kit-read-small-{}-{}",
+            std::process::id(),
+            module_path!().replace("::", "-")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("small");
+        std::fs::write(&file, b"hello").unwrap();
+        // A huge limit must not allocate limit + 1 bytes up front (that overflows / aborts).
+        assert_eq!(
+            read_small_regular(&file, usize::MAX - 1).as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(read_small_regular(&file, 5).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(read_small_regular(&file, 4), None);
+        let empty = dir.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(read_small_regular(&empty, 64).as_deref(), Some(&b""[..]));
+        let big = dir.join("big");
+        std::fs::write(&big, vec![b'x'; 300]).unwrap();
+        assert_eq!(read_small_regular(&big, 300).map(|d| d.len()), Some(300));
+        assert_eq!(read_small_regular(&big, 299), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     fn scratch(tag: &str) -> PathBuf {

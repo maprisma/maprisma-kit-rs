@@ -4,8 +4,10 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::process::{Command, ExitStatus, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Output of [`run_bounded_output`] when the child exited within the timeout and size caps.
@@ -48,8 +50,87 @@ fn read_bounded_and_drain(mut r: impl Read, limit: usize) -> io::Result<(Vec<u8>
     }
 }
 
+unsafe extern "C" {
+    /// POSIX `kill(2)` from the C library std links anyway (`pid_t` is `i32` on Linux).
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+const SIGKILL: i32 = 9;
+
+/// `command` spawned as the leader of a new process group, so [`kill_group`] can end anything
+/// it started that still holds the pipes.
+fn spawn_grouped(command: &mut Command) -> io::Result<Child> {
+    command.process_group(0).spawn()
+}
+
+/// Kills the child's whole process group (grandchildren holding a pipe included, so the reader
+/// threads see EOF and end) and reaps the child.
+fn kill_group(child: &mut Child) {
+    if let Ok(pid) = i32::try_from(child.id())
+        && pid > 0
+    {
+        // SAFETY: plain syscall; the group is ours (`spawn_grouped`).
+        unsafe {
+            kill(-pid, SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Polls with a short, growing sleep until `done()` or `deadline`; whether `done()` came first.
+fn poll_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+    let mut poll = Duration::from_millis(2);
+    loop {
+        if done() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll.min(deadline.saturating_duration_since(now)));
+        poll = (poll * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// Waits for the child until `deadline`; `None` (child and its group killed and reaped) on
+/// timeout or a wait error.
+fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    let mut status = None;
+    let mut failed = false;
+    let exited = poll_until(deadline, || match child.try_wait() {
+        Ok(Some(s)) => {
+            status = Some(s);
+            true
+        }
+        Ok(None) => false,
+        Err(_) => {
+            failed = true;
+            true
+        }
+    });
+    if !exited || failed {
+        kill_group(child);
+        return None;
+    }
+    status
+}
+
+/// Joins the reader threads once they end; when something the child started still holds a pipe
+/// at `deadline`, kills the group first so they end. Never leaves a reader thread behind.
+fn join_readers<T>(child: &mut Child, deadline: Instant, readers: Vec<JoinHandle<T>>) -> Option<Vec<T>> {
+    let in_time = poll_until(deadline, || readers.iter().all(JoinHandle::is_finished));
+    if !in_time {
+        kill_group(child);
+    }
+    let joined: Vec<T> = readers.into_iter().filter_map(|h| h.join().ok()).collect();
+    in_time.then_some(joined)
+}
+
 /// Runs `program` with `args`, `stdin`/`stderr` redirected to null, enforcing a wall-clock
-/// `timeout` and a `max_bytes` stdout cap. Kills and reaps the child process on timeout.
+/// `timeout` and a `max_bytes` stdout cap. Kills and reaps the child process (and anything it
+/// started in its process group) on timeout; the reader thread always ends and is joined.
 ///
 /// Returns `Some(stdout)` only when the process exits cleanly within `timeout`, succeeds
 /// (`status.success()`), and writes at most `max_bytes` bytes to stdout.
@@ -59,47 +140,33 @@ pub fn run_bounded(
     timeout: Duration,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
+    let deadline = Instant::now() + timeout;
+    let mut child = spawn_grouped(
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_group(&mut child);
+        return None;
+    };
     let reader = std::thread::spawn(move || {
         let (buf, exceeded) = read_bounded_and_drain(stdout, max_bytes).ok()?;
         (!exceeded).then_some(buf)
     });
 
-    let deadline = Instant::now() + timeout;
-    let mut poll = Duration::from_millis(2);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(poll.min(remaining));
-                poll = (poll * 2).min(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-
-    if !status.success() {
+    let Some(status) = wait_until(&mut child, deadline) else {
+        let _ = reader.join();
         return None;
-    }
-    reader.join().ok()?
+    };
+    let out = join_readers(&mut child, deadline, vec![reader])?
+        .into_iter()
+        .next()
+        .flatten()?;
+    status.success().then_some(out)
 }
 
 /// Runs `program` with `args`, capturing both stdout and stderr (each capped), returning
@@ -108,6 +175,7 @@ pub fn run_bounded(
 ///
 /// Returns `None` if spawning fails, `timeout` elapses, or stdout exceeds `max_stdout`.
 /// Excess stderr beyond `max_stderr` is truncated cleanly rather than failing the call.
+/// The reader threads always end and are joined (the process group is killed on timeout).
 pub fn run_bounded_output(
     program: impl AsRef<OsStr>,
     args: &[&str],
@@ -115,15 +183,19 @@ pub fn run_bounded_output(
     max_stdout: usize,
     max_stderr: usize,
 ) -> Option<BoundedOutput> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
+    let deadline = Instant::now() + timeout;
+    let mut child = spawn_grouped(
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .ok()?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        kill_group(&mut child);
+        return None;
+    };
 
     let out_reader = std::thread::spawn(move || {
         let (buf, exceeded) = read_bounded_and_drain(stdout, max_stdout).ok()?;
@@ -132,35 +204,19 @@ pub fn run_bounded_output(
     let err_reader = std::thread::spawn(move || {
         read_bounded_and_drain(stderr, max_stderr)
             .map(|(buf, _)| buf)
-            .unwrap_or_default()
+            .ok()
     });
+    let readers = vec![out_reader, err_reader];
 
-    let deadline = Instant::now() + timeout;
-    let mut poll = Duration::from_millis(2);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(poll.min(remaining));
-                poll = (poll * 2).min(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    let Some(status) = wait_until(&mut child, deadline) else {
+        for r in readers {
+            let _ = r.join();
         }
+        return None;
     };
-
-    let stdout_buf = out_reader.join().ok()??;
-    let stderr_buf = err_reader.join().unwrap_or_default();
+    let mut joined = join_readers(&mut child, deadline, readers)?.into_iter();
+    let stdout_buf = joined.next().flatten()?;
+    let stderr_buf = joined.next().flatten().unwrap_or_default();
     Some(BoundedOutput {
         status,
         stdout: stdout_buf,
@@ -187,21 +243,18 @@ where
     W: Write + Send,
     F: FnMut(u64),
 {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn_grouped(
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("child stdout unavailable"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("child stderr unavailable"))?;
+    let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        kill_group(&mut child);
+        return Err(io::Error::other("child stdout/stderr unavailable"));
+    };
 
     let written_counter = AtomicU64::new(0);
     let abort_child = AtomicBool::new(false);
@@ -257,8 +310,7 @@ where
                 on_progress(cur);
             }
             if abort_child.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(&mut child);
                 break Err(io::Error::other("aborted while streaming output"));
             }
             match child.try_wait() {
@@ -266,8 +318,7 @@ where
                 Ok(None) => {
                     let now = Instant::now();
                     if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_group(&mut child);
                         break Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
                     }
                     let remaining = deadline.saturating_duration_since(now);
@@ -275,11 +326,21 @@ where
                     poll = (poll * 2).min(Duration::from_millis(25));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_group(&mut child);
                     break Err(e);
                 }
             }
+        };
+
+        // The child is gone; something it started may still hold a pipe. Give the readers until
+        // the deadline, then end the group so the scoped threads can be joined.
+        let status_res = match status_res {
+            Ok(status) if !poll_until(deadline, || out_handle.is_finished() && err_handle.is_finished()) => {
+                kill_group(&mut child);
+                let _ = status;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "command output did not end"))
+            }
+            other => other,
         };
 
         let copy_res = out_handle
@@ -388,6 +449,64 @@ mod tests {
         assert!(!res.status.success());
         assert_eq!(res.stdout, b"pkg 1.0\n");
         assert_eq!(res.stderr, b"err");
+    }
+
+    /// Whether `pid` is still running (absent or a zombie counts as gone).
+    fn alive(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rfind(')').map(|i| !s[i + 1..].trim_start().starts_with('Z')))
+            .unwrap_or(false)
+    }
+
+    fn gone_soon(pid: &str) -> bool {
+        poll_until(Instant::now() + Duration::from_secs(2), || !alive(pid))
+    }
+
+    #[test]
+    fn lingering_grandchild_neither_blocks_nor_leaks() {
+        let dir = std::env::temp_dir().join(format!("cmd-group-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        let script = format!("sleep 5 & echo $! > '{}'; printf hi", pidfile.display());
+
+        // The shell exits at once but its background `sleep` keeps stdout open: the reader must
+        // not wait 5 s for it, and the `sleep` must not outlive the call.
+        for run in 0..3 {
+            let start = Instant::now();
+            let ok = match run {
+                0 => run_bounded("sh", &["-c", &script], Duration::from_millis(300), 64).is_some(),
+                1 => run_bounded_output("sh", &["-c", &script], Duration::from_millis(300), 64, 64)
+                    .is_some(),
+                _ => {
+                    let mut sink = Vec::new();
+                    run_bounded_to_writer(
+                        "sh",
+                        &["-c", &script],
+                        &mut sink,
+                        Duration::from_millis(300),
+                        64,
+                        64,
+                        |_| {},
+                    )
+                    .is_ok()
+                }
+            };
+            assert!(!ok, "run {run}: output never ended in time");
+            assert!(start.elapsed() < Duration::from_secs(2), "run {run} blocked on the reader");
+            let pid = std::fs::read_to_string(&pidfile).unwrap();
+            assert!(gone_soon(pid.trim()), "run {run}: grandchild survived");
+        }
+
+        // On timeout the whole group goes, not only the direct child.
+        let script = format!("sleep 30 & echo $! > '{}'; sleep 30", pidfile.display());
+        let start = Instant::now();
+        assert_eq!(run_bounded("sh", &["-c", &script], Duration::from_millis(300), 64), None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        assert!(gone_soon(pid.trim()), "grandchild survived the timeout");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

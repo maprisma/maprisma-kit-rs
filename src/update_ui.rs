@@ -723,9 +723,7 @@ where
 {
     let (mut tx, rx) = cosmic::iced::futures::channel::mpsc::channel::<UpdateMsg>(32);
     std::thread::spawn(move || {
-        let res = crate::update::update(app, |p| {
-            let _ = tx.try_send(UpdateMsg::Progress(p));
-        })
+        let res = crate::update::update(app, |p| send_progress(&mut tx, p))
         .map_err(|e| e.message);
         let _ = cosmic::iced::futures::executor::block_on(
             cosmic::iced::futures::SinkExt::send(&mut tx, UpdateMsg::UpdateFinished(res)),
@@ -734,10 +732,56 @@ where
     cosmic::task::stream(cosmic::iced::futures::StreamExt::map(rx, map))
 }
 
+/// Sends `p` to the UI: download ticks may be dropped when the channel is full (the next one
+/// catches up), every other state (Checking, Verifying, Installing, Restarting, Failed) waits
+/// for room so the banner never misses a step.
+fn send_progress(
+    tx: &mut cosmic::iced::futures::channel::mpsc::Sender<UpdateMsg>,
+    p: Progress,
+) {
+    if matches!(p, Progress::Downloading { .. }) {
+        let _ = tx.try_send(UpdateMsg::Progress(p));
+    } else {
+        let _ = cosmic::iced::futures::executor::block_on(cosmic::iced::futures::SinkExt::send(
+            tx,
+            UpdateMsg::Progress(p),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::update::{Compat, CompatHit, Release};
+
+    #[test]
+    fn terminal_progress_is_never_dropped() {
+        let (mut tx, rx) = cosmic::iced::futures::channel::mpsc::channel::<UpdateMsg>(1);
+        let sender = std::thread::spawn(move || {
+            for got in 0..50 {
+                send_progress(&mut tx, Progress::Downloading { got, total: Some(50) });
+            }
+            send_progress(&mut tx, Progress::Verifying);
+            send_progress(&mut tx, Progress::Installing);
+            send_progress(&mut tx, Progress::Restarting);
+        });
+        // Read only after the sender is stuck on a full channel.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let got: Vec<UpdateMsg> =
+            cosmic::iced::futures::executor::block_on(cosmic::iced::futures::StreamExt::collect(rx));
+        sender.join().unwrap();
+        let tail: Vec<&Progress> = got
+            .iter()
+            .filter_map(|m| match m {
+                UpdateMsg::Progress(p) if !matches!(p, Progress::Downloading { .. }) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            [&Progress::Verifying, &Progress::Installing, &Progress::Restarting]
+        );
+    }
 
     fn base_status() -> Status {
         Status {

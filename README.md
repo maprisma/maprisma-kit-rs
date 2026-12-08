@@ -9,7 +9,7 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 | Feature | Module | Dependencies | Description |
 | --- | --- | --- | --- |
 | *(always on)* | `maprisma_kit::desktop` | `std` only | Unified desktop detection (`COSMIC`, `Hyprland`, `KDE`, `Other`), `XDG_CURRENT_DESKTOP` + session fallbacks, and live Hyprland socket validation. |
-| `look` *(default)* | `maprisma_kit::look` | `libcosmic`, `libc`, `serde_json` | Desktop colour palettes, interface/monospace fonts, window corner radius, GTK text scaling, bounded no-follow config reads, timed `hyprctl`/`gsettings` queries, and cached `libcosmic` themes. |
+| `look` *(default)* | `maprisma_kit::look` | `libcosmic`, `libc`, `serde_json` | Desktop colour palettes, interface/monospace fonts, window corner radius, GTK text scaling, bounded no-follow config reads, timed `hyprctl`/`gsettings` queries gated on file stamps, an off-thread `refresh_task` / `refresh_async`, and cached `libcosmic` themes. |
 | `corners` *(default)* | `maprisma_kit::corners` | `look` | Corner radius presets (`"desktop"`, `"slight"`, `"rounded"`, `"square"`), cached `Sizes` and themes, `system_theme_update`, and `apply` / `apply_window` / `set_app_theme` helpers. |
 | `window-size` *(default)* | `maprisma_kit::window_size` | `serde_json` | Window size clamping, JSON persistence, `Debounce` with Hyprland `moved()` / `saved_position()`, and timed Hyprland floating window position save/restore. |
 | `shot` *(default)* | `maprisma_kit::shot` | `libc`, `png` | Safe F12 PNG screenshot and optional `.txt` note persistence (`0700` private dir, `O_NOFOLLOW`, `O_EXCL`, `0600`, `fsync`, `AlreadyExists` retry, bounded `user-dirs.dirs` read, premultiplied-alpha PNG encoding), parameterized by `AppInfo` and `ShotLabels`. |
@@ -25,7 +25,7 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 
 ```toml
 [dependencies]
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.2.0" }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.3.1" }
 ```
 
 ```rust
@@ -48,11 +48,25 @@ fn system_theme_update(
 
 On COSMIC, `corners` caches the system desktop corner radius (`SYSTEM_RADIUS`) and derived themes (`THEME_CACHE`). Forwarding `system_theme_update` is what invalidates those caches when the user changes COSMIC Settings' corner radius, light/dark mode, or accent colour.
 
+### Desktop look refresh off the UI thread (`look::refresh_task`)
+
+`look::refresh()` is cheap since 0.3.1 (it `stat`s the colour file and dconf's database every 5 s and only reads or asks `gsettings` when they changed), but it still does blocking I/O on the calling thread. In a periodic tick, prefer `look::refresh_task`, which runs the refresh on a background thread when it is due and sends the result back as a message:
+
+```rust
+Message::Tick => {
+    // was: if look::refresh() { self.restyle() }
+    return look::refresh_task(Message::LookRefreshed);
+}
+Message::LookRefreshed(changed) => if changed { return self.restyle(); }
+```
+
+`refresh_task` returns `Task::none()` when nothing is due or a background refresh is still running. `look::refresh_async()` is the same as a plain future (`impl Future<Output = bool> + Send`).
+
 ### Lightweight tray-only crate (no `libcosmic`)
 
 ```toml
 [dependencies]
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.2.0", default-features = false, features = ["present"] }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.3.1", default-features = false, features = ["present"] }
 ```
 
 > **Note:** Cargo unifies feature flags across all binaries within a single Cargo package, so per-binary feature stripping (such as compiling a tray binary without `libcosmic`) only takes effect when the tray lives in its own Cargo package (for example, a separate `tray` member crate in a Cargo workspace).
