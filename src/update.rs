@@ -1083,48 +1083,72 @@ pub fn advisories_may_match(
 const PACMAN_LOCAL_DB: &str = "/var/lib/pacman/local";
 
 /// Whether a package may have been installed or removed since this process started (then a
-/// library it loaded may be gone, which `ldd` finds); `true` when either time is unknown.
+/// library it loaded may be gone, which `ldd` finds); `true` when anything is unknown.
 fn libs_may_have_changed() -> bool {
     let Ok(db) = std::fs::metadata(PACMAN_LOCAL_DB).and_then(|m| m.modified()) else {
         return true;
     };
-    let Some(started) = process_start_time() else {
+    let (Some(start_ticks), Ok(proc_stat)) = (
+        process_start_ticks(),
+        std::fs::read_to_string("/proc/stat"),
+    ) else {
         return true;
     };
-    package_db_changed_since(db, started)
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    libs_may_have_changed_at(db, start_ticks, &proc_stat, ticks)
 }
 
-/// `db_mtime` is at or after `started` (with 2 s of slack for clock granularity).
-fn package_db_changed_since(db_mtime: SystemTime, started: SystemTime) -> bool {
-    db_mtime + Duration::from_secs(2) >= started
-}
+/// Slack when comparing the package database's mtime with the start (clock granularity, small
+/// clock adjustments); errs towards running `ldd`.
+const START_SLACK: Duration = Duration::from_secs(60);
 
-/// When this process started: boot time (`/proc/stat` `btime`) plus its start in clock ticks
-/// (`/proc/self/stat` field 22).
-fn process_start_time() -> Option<SystemTime> {
-    static START: OnceLock<Option<SystemTime>> = OnceLock::new();
-    *START.get_or_init(|| {
-        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-        let boot = std::fs::read_to_string("/proc/stat").ok()?;
-        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        parse_process_start(&stat, &boot, ticks)
-    })
-}
-
-fn parse_process_start(self_stat: &str, proc_stat: &str, ticks: libc::c_long) -> Option<SystemTime> {
-    if ticks <= 0 {
-        return None;
+/// `db_mtime` (wall clock) against the process start, which is `start_ticks` after boot. The boot
+/// time (`btime` in `proc_stat`) is read fresh for every check: it moves whenever the wall clock
+/// is stepped (NTP after boot, RTC drift), and the start must be in the same wall-clock frame as
+/// the mtime. `true` when unknown.
+fn libs_may_have_changed_at(
+    db_mtime: SystemTime,
+    start_ticks: u64,
+    proc_stat: &str,
+    ticks: libc::c_long,
+) -> bool {
+    match (parse_btime(proc_stat), u64::try_from(ticks).ok().filter(|t| *t > 0)) {
+        (Some(btime), Some(ticks)) => match start_time(start_ticks, btime, ticks) {
+            Some(started) => package_db_changed_since(db_mtime, started),
+            None => true,
+        },
+        _ => true,
     }
+}
+
+/// `db_mtime` is at or after `started` (with [`START_SLACK`]).
+fn package_db_changed_since(db_mtime: SystemTime, started: SystemTime) -> bool {
+    db_mtime + START_SLACK >= started
+}
+
+/// This process's start in clock ticks after boot (`/proc/self/stat` field 22); it never
+/// changes, so it is read once.
+fn process_start_ticks() -> Option<u64> {
+    static START: OnceLock<Option<u64>> = OnceLock::new();
+    *START.get_or_init(|| parse_start_ticks(&std::fs::read_to_string("/proc/self/stat").ok()?))
+}
+
+fn parse_start_ticks(self_stat: &str) -> Option<u64> {
     // Fields after the `comm` (which may hold spaces and parentheses) start at field 3.
     let after = &self_stat[self_stat.rfind(')')? + 1..];
-    let start_ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
-    let btime: u64 = proc_stat
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn parse_btime(proc_stat: &str) -> Option<u64> {
+    proc_stat
         .lines()
         .find_map(|l| l.strip_prefix("btime "))?
         .trim()
         .parse()
-        .ok()?;
-    let ticks = ticks as u64;
+        .ok()
+}
+
+fn start_time(start_ticks: u64, btime: u64, ticks: u64) -> Option<SystemTime> {
     let since_boot = Duration::from_secs(start_ticks / ticks)
         + Duration::from_nanos((start_ticks % ticks) * 1_000_000_000 / ticks);
     UNIX_EPOCH.checked_add(Duration::from_secs(btime) + since_boot)
@@ -4219,15 +4243,43 @@ mod tests {
         let start = UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert!(!package_db_changed_since(start - Duration::from_secs(3600), start));
         assert!(package_db_changed_since(start + Duration::from_secs(60), start));
-        assert!(package_db_changed_since(start - Duration::from_secs(1), start), "slack");
+        assert!(package_db_changed_since(start - Duration::from_secs(30), start), "slack");
         let stat = "1234 (my (odd) app) S 1 1234 1234 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 250 0 0";
+        assert_eq!(parse_start_ticks(stat), Some(250));
+        assert_eq!(parse_start_ticks("garbage"), None);
+        assert_eq!(parse_btime("cpu 1 2 3\nbtime 1000\n"), Some(1000));
+        assert_eq!(parse_btime("cpu 1\n"), None);
         assert_eq!(
-            parse_process_start(stat, "cpu 1 2 3\nbtime 1000\n", 100),
+            start_time(250, 1000, 100),
             Some(UNIX_EPOCH + Duration::from_millis(1_002_500))
         );
-        assert_eq!(parse_process_start(stat, "cpu 1\n", 100), None);
-        assert_eq!(parse_process_start("garbage", "btime 1\n", 100), None);
-        assert!(process_start_time().is_some_and(|t| t <= SystemTime::now()));
+        assert!(process_start_ticks().is_some());
+
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        // Unknowns run ldd.
+        assert!(libs_may_have_changed_at(at(0), 250, "cpu 1\n", 100));
+        assert!(libs_may_have_changed_at(at(0), 250, "btime 1000\n", 0));
+        // Started 2.5 s after a boot at 1000; nothing installed since.
+        assert!(!libs_may_have_changed_at(at(500), 250, "btime 1000\n", 100));
+        assert!(libs_may_have_changed_at(at(2000), 250, "btime 1000\n", 100));
+    }
+
+    #[test]
+    fn ldd_check_follows_a_stepped_clock() {
+        // Started 1000 s after boot; the wall clock said boot was at 100 000 then. Afterwards NTP
+        // stepped it back 10 minutes, so btime now reads 99 400, and an upgrade 5 minutes after
+        // the start got mtime 99 400 + 1000 + 300 = 100 700 (wall clock after the step).
+        let ticks = 100;
+        let start_ticks = 1000 * 100;
+        let upgrade = UNIX_EPOCH + Duration::from_secs(100_700);
+        // A start computed once with the old btime puts the upgrade before the start: ldd skipped.
+        let cached_start = start_time(start_ticks, 100_000, ticks).unwrap();
+        assert!(!package_db_changed_since(upgrade, cached_start));
+        // With btime read at check time the upgrade is after the start.
+        assert!(libs_may_have_changed_at(upgrade, start_ticks, "btime 99400\n", 100));
+        // And a database older than the start (same frame) still skips it.
+        let before = UNIX_EPOCH + Duration::from_secs(99_400 + 1000 - 3600);
+        assert!(!libs_may_have_changed_at(before, start_ticks, "btime 99400\n", 100));
     }
 
     #[test]

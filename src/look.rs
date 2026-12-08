@@ -491,9 +491,20 @@ struct FileStamp {
     ctime: (i64, i64),
 }
 
+/// The stamp of `path` itself (a colour file is read without following a link, so a link is
+/// stamped as such).
 fn file_stamp(path: &Path) -> Option<FileStamp> {
+    stamp_of(std::fs::symlink_metadata(path).ok()?)
+}
+
+/// The stamp of what `path` points to (dconf's database may be linked from a dotfile setup;
+/// dconf replaces the target, never the link).
+fn target_stamp(path: &Path) -> Option<FileStamp> {
+    stamp_of(std::fs::metadata(path).ok()?)
+}
+
+fn stamp_of(m: std::fs::Metadata) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
     Some(FileStamp {
         dev: m.dev(),
         ino: m.ino(),
@@ -560,10 +571,57 @@ fn colour_file(desktop: Desktop) -> Option<PathBuf> {
     }
 }
 
-/// dconf's user database (`$XDG_CONFIG_HOME/dconf/user`): dconf replaces it on every change of a
-/// GSettings key, so its stamp tells when `gsettings` is worth asking.
+/// The file GSettings keeps the user's values in (`$XDG_CONFIG_HOME/dconf/user`): dconf
+/// replaces it on every change of a key, so its stamp tells when `gsettings` is worth asking.
+/// Resolved once per process (the environment doesn't change).
 fn dconf_db() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", ".config").join("dconf/user")
+    static DB: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let backend = std::env::var("GSETTINGS_BACKEND").ok();
+        let profile = std::env::var("DCONF_PROFILE").ok();
+        gsettings_db_in(
+            &xdg("XDG_CONFIG_HOME", ".config"),
+            backend.as_deref(),
+            profile.as_deref(),
+            |p| read_small(p, 64 * 1024),
+        )
+    })
+    .clone()
+}
+
+/// [`dconf_db`] for `config` (`$XDG_CONFIG_HOME`), `GSETTINGS_BACKEND` and `DCONF_PROFILE`:
+/// the keyfile backend's `glib-2.0/settings/keyfile`; with a profile, its `user-db:NAME` when
+/// NAME is a plain file name; else `dconf/user` (anything else — memory backend, odd profiles —
+/// falls back to the 60 s safety re-read).
+fn gsettings_db_in(
+    config: &Path,
+    backend: Option<&str>,
+    profile: Option<&str>,
+    read: impl Fn(&Path) -> Option<String>,
+) -> PathBuf {
+    if backend == Some("keyfile") {
+        return config.join("glib-2.0/settings/keyfile");
+    }
+    let user_db = profile
+        .filter(|p| !p.is_empty())
+        .and_then(|p| {
+            let path = if p.starts_with('/') {
+                PathBuf::from(p)
+            } else if !p.contains('/') {
+                Path::new("/etc/dconf/profile").join(p)
+            } else {
+                return None;
+            };
+            read(&path)
+        })
+        .and_then(|text| {
+            text.lines()
+                .find_map(|l| l.trim().strip_prefix("user-db:").map(|n| n.trim().to_string()))
+        })
+        .filter(|n| {
+            !n.is_empty() && n != "." && n != ".." && !n.contains('/') && !n.contains('\0')
+        });
+    config.join("dconf").join(user_db.as_deref().unwrap_or("user"))
 }
 
 fn live_gsettings(key: &str) -> Option<String> {
@@ -605,7 +663,7 @@ fn sample(desktop: Desktop, probes: &Probes, src: &Sources<'_>, now: Instant) ->
         out.colour = Some((colour_stamp, (!palette.is_empty()).then_some(palette), fonts));
     }
 
-    let dconf_stamp = file_stamp(&src.dconf_db);
+    let dconf_stamp = target_stamp(&src.dconf_db);
     if probes.dconf.due(dconf_stamp, now, SAFETY_EVERY) {
         let scale = match src.scale_override {
             Some(scale) => scale,
@@ -1223,6 +1281,62 @@ mod tests {
         assert_eq!(calls.borrow().len(), 1);
         step(&mut st, Desktop::Cosmic, &src, t0 + Duration::from_secs(61));
         assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn dconf_database_behind_a_symlink() {
+        // Dotfile setups link `dconf/user` elsewhere; dconf replaces the target, not the link.
+        let fx = Fixture::new("dconf-link");
+        let real = fx.dir.join("real-user");
+        fx.replace(&real, "db-1");
+        symlink(&real, &fx.dconf).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let gsettings = |_: &str| {
+            calls.set(calls.get() + 1);
+            Some("1.0\n".to_string())
+        };
+        let src = Sources {
+            colour_file: None,
+            dconf_db: fx.dconf.clone(),
+            gsettings: &gsettings,
+            radius: &|| None,
+            fonts: false,
+            scale_override: None,
+        };
+        let t0 = Instant::now();
+        let mut state = blank_state(t0);
+        step(&mut state, Desktop::Kde, &src, t0);
+        assert_eq!(calls.get(), 1);
+        step(&mut state, Desktop::Kde, &src, t0 + Duration::from_secs(5));
+        assert_eq!(calls.get(), 1);
+        fx.replace(&real, "db-2-longer");
+        step(&mut state, Desktop::Kde, &src, t0 + Duration::from_secs(10));
+        assert_eq!(calls.get(), 2, "a change behind the link must be seen");
+    }
+
+    #[test]
+    fn gsettings_database_per_backend_and_profile() {
+        let config = Path::new("/home/u/.config");
+        let none = |_: &Path| None;
+        assert_eq!(gsettings_db_in(config, None, None, none), config.join("dconf/user"));
+        assert_eq!(
+            gsettings_db_in(config, Some("keyfile"), None, none),
+            config.join("glib-2.0/settings/keyfile")
+        );
+        assert_eq!(gsettings_db_in(config, Some("dconf"), None, none), config.join("dconf/user"));
+        let profile = |p: &Path| {
+            (p == Path::new("/etc/dconf/profile/work"))
+                .then(|| "# comment\nuser-db:work\nsystem-db:site\n".to_string())
+        };
+        assert_eq!(
+            gsettings_db_in(config, None, Some("work"), profile),
+            config.join("dconf/work")
+        );
+        let odd = |_: &Path| Some("user-db:../../etc/passwd\n".to_string());
+        assert_eq!(gsettings_db_in(config, None, Some("x"), odd), config.join("dconf/user"));
+        assert_eq!(gsettings_db_in(config, None, Some("missing"), none), config.join("dconf/user"));
+        let abs = |p: &Path| (p == Path::new("/opt/p")).then(|| "user-db:mine".to_string());
+        assert_eq!(gsettings_db_in(config, None, Some("/opt/p"), abs), config.join("dconf/mine"));
     }
 
     #[test]

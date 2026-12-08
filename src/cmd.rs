@@ -4,6 +4,8 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,11 +28,65 @@ pub struct BoundedFileOutput {
     pub stderr: Vec<u8>,
 }
 
-fn read_bounded_and_drain(mut r: impl Read, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    /// POSIX `poll(2)` (`nfds_t` is `unsigned long` on Linux).
+    fn poll(fds: *mut PollFd, nfds: std::ffi::c_ulong, timeout: i32) -> i32;
+}
+
+const POLLIN: i16 = 0x1;
+/// How often a reader waiting for data looks at its stop flag.
+const STOP_CHECK_MS: i32 = 25;
+
+/// Waits until `fd` has data or end-of-file (or an error) to read; `Ok(false)` once `stop` is set.
+/// A reader never blocks in `read` on a pipe that something outside our process group keeps
+/// open, so the caller's timeout stays a hard bound.
+fn wait_readable(fd: i32, stop: &AtomicBool) -> io::Result<bool> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut p = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid `pollfd` for the duration of the call.
+        let rc = unsafe { poll(&mut p, 1, STOP_CHECK_MS) };
+        if rc > 0 {
+            return Ok(true);
+        }
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "reader stopped")
+}
+
+fn read_bounded_and_drain(
+    mut r: impl Read + AsRawFd,
+    limit: usize,
+    stop: &AtomicBool,
+) -> io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut exceeded = false;
     let mut chunk = [0u8; 8192];
     loop {
+        if !wait_readable(r.as_raw_fd(), stop)? {
+            return Err(stopped());
+        }
         match r.read(&mut chunk) {
             Ok(0) => return Ok((buf, exceeded)),
             Ok(n) => {
@@ -118,11 +174,18 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
 }
 
 /// Joins the reader threads once they end; when something the child started still holds a pipe
-/// at `deadline`, kills the group first so they end. Never leaves a reader thread behind.
-fn join_readers<T>(child: &mut Child, deadline: Instant, readers: Vec<JoinHandle<T>>) -> Option<Vec<T>> {
+/// at `deadline`, kills the group and stops the readers. Never leaves a reader thread behind.
+fn join_readers<T>(
+    child: &mut Child,
+    deadline: Instant,
+    stop: &AtomicBool,
+    readers: Vec<JoinHandle<T>>,
+) -> Option<Vec<T>> {
     let in_time = poll_until(deadline, || readers.iter().all(JoinHandle::is_finished));
     if !in_time {
         kill_group(child);
+        // Something outside the group (`setsid`) may still hold a pipe: the readers stop anyway.
+        stop.store(true, Ordering::Release);
     }
     let joined: Vec<T> = readers.into_iter().filter_map(|h| h.join().ok()).collect();
     in_time.then_some(joined)
@@ -153,16 +216,19 @@ pub fn run_bounded(
         kill_group(&mut child);
         return None;
     };
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
     let reader = std::thread::spawn(move || {
-        let (buf, exceeded) = read_bounded_and_drain(stdout, max_bytes).ok()?;
+        let (buf, exceeded) = read_bounded_and_drain(stdout, max_bytes, &reader_stop).ok()?;
         (!exceeded).then_some(buf)
     });
 
     let Some(status) = wait_until(&mut child, deadline) else {
+        stop.store(true, Ordering::Release);
         let _ = reader.join();
         return None;
     };
-    let out = join_readers(&mut child, deadline, vec![reader])?
+    let out = join_readers(&mut child, deadline, &stop, vec![reader])?
         .into_iter()
         .next()
         .flatten()?;
@@ -197,24 +263,27 @@ pub fn run_bounded_output(
         return None;
     };
 
+    let stop = Arc::new(AtomicBool::new(false));
+    let (out_stop, err_stop) = (Arc::clone(&stop), Arc::clone(&stop));
     let out_reader = std::thread::spawn(move || {
-        let (buf, exceeded) = read_bounded_and_drain(stdout, max_stdout).ok()?;
+        let (buf, exceeded) = read_bounded_and_drain(stdout, max_stdout, &out_stop).ok()?;
         (!exceeded).then_some(buf)
     });
     let err_reader = std::thread::spawn(move || {
-        read_bounded_and_drain(stderr, max_stderr)
+        read_bounded_and_drain(stderr, max_stderr, &err_stop)
             .map(|(buf, _)| buf)
             .ok()
     });
     let readers = vec![out_reader, err_reader];
 
     let Some(status) = wait_until(&mut child, deadline) else {
+        stop.store(true, Ordering::Release);
         for r in readers {
             let _ = r.join();
         }
         return None;
     };
-    let mut joined = join_readers(&mut child, deadline, readers)?.into_iter();
+    let mut joined = join_readers(&mut child, deadline, &stop, readers)?.into_iter();
     let stdout_buf = joined.next().flatten()?;
     let stderr_buf = joined.next().flatten().unwrap_or_default();
     Some(BoundedOutput {
@@ -258,12 +327,16 @@ where
 
     let written_counter = AtomicU64::new(0);
     let abort_child = AtomicBool::new(false);
+    let stop_readers = AtomicBool::new(false);
 
     let (status_res, copy_res, stderr_buf) = std::thread::scope(|s| {
         let out_handle = s.spawn(|| -> io::Result<u64> {
             let mut buf = [0u8; 64 * 1024];
             let mut total: u64 = 0;
             loop {
+                if !wait_readable(stdout.as_raw_fd(), &stop_readers)? {
+                    return Err(stopped());
+                }
                 match stdout.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -293,8 +366,9 @@ where
             Ok(total)
         });
 
+        let stop_err = &stop_readers;
         let err_handle = s.spawn(move || -> Vec<u8> {
-            read_bounded_and_drain(stderr, max_stderr)
+            read_bounded_and_drain(stderr, max_stderr, stop_err)
                 .map(|(buf, _)| buf)
                 .unwrap_or_default()
         });
@@ -342,6 +416,9 @@ where
             }
             other => other,
         };
+        // The child (and its group) is gone, or the readers finished: readers kept waiting only by
+        // a pipe held outside the group stop now, so the joins below are bounded.
+        stop_readers.store(true, Ordering::Release);
 
         let copy_res = out_handle
             .join()
@@ -506,6 +583,48 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         let pid = std::fs::read_to_string(&pidfile).unwrap();
         assert!(gone_soon(pid.trim()), "grandchild survived the timeout");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escaped_descendant_cannot_stretch_the_timeout() {
+        let dir = std::env::temp_dir().join(format!("cmd-setsid-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("pid");
+        // `setsid` leaves our process group, so the group kill misses it; it keeps the pipes open
+        // for 3 s. The call must still end near its 300 ms timeout.
+        let script = format!("setsid sleep 3 & echo $! > '{}'; printf hi", pidfile.display());
+        let cleanup = |pidfile: &std::path::Path| {
+            if let Ok(pid) = std::fs::read_to_string(pidfile) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+            }
+        };
+        for run in 0..3 {
+            let start = Instant::now();
+            let ok = match run {
+                0 => run_bounded("sh", &["-c", &script], Duration::from_millis(300), 64).is_some(),
+                1 => run_bounded_output("sh", &["-c", &script], Duration::from_millis(300), 64, 64)
+                    .is_some(),
+                _ => {
+                    let mut sink = Vec::new();
+                    run_bounded_to_writer(
+                        "sh",
+                        &["-c", &script],
+                        &mut sink,
+                        Duration::from_millis(300),
+                        64,
+                        64,
+                        |_| {},
+                    )
+                    .is_ok()
+                }
+            };
+            let took = start.elapsed();
+            cleanup(&pidfile);
+            assert!(!ok, "run {run}: output never ended in time");
+            assert!(took < Duration::from_millis(1500), "run {run} took {took:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

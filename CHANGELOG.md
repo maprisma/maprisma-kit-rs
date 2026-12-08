@@ -20,22 +20,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `look::refresh()` is cheap: the colour file (`scheme.json` / `kdeglobals`) is read only when its
   inode, size or times changed; `gsettings` (text size on every desktop, fonts on Hyprland and
-  others) runs only when dconf's database (`$XDG_CONFIG_HOME/dconf/user`) changed, plus a 60 s
-  safety re-read. Hyprland's rounding is asked over its request socket (no `hyprctl` process;
+  others) runs only when the GSettings database changed (`$XDG_CONFIG_HOME/dconf/user`, followed
+  through a symlink; the keyfile backend's file or a `DCONF_PROFILE` `user-db` when set), plus a
+  60 s safety re-read. Hyprland's rounding is asked over its request socket (no `hyprctl` process;
   `hyprctl` stays the fallback).
 - `look::keep_fonts()` no longer clones the font names on every frame.
 - `kdeglobals` is parsed in one pass for palette and fonts.
 - Bounded reads in `update` and `shot` size their buffer from `fstat` instead of allocating the
   whole limit up front.
 - Update check: `pacman -Q` runs only when an advisory could match this app; `ldd` only when the
-  pacman database changed since the app started. The `PATH` scan for Maprisma Settings is cached
+  pacman database changed since the app started (boot time re-read on each check, so a stepped
+  wall clock can't hide an upgrade). The `PATH` scan for Maprisma Settings is cached
   for 60 s.
 
 ### Fixed
 
 - `cmd::run_bounded*`: the child runs in its own process group, which is killed on timeout or
-  error, and reader threads are always joined (no leaked threads, no hang when a grandchild keeps
-  a pipe open).
+  error; reader threads wait with `poll` and a stop flag, so they are always joined and the
+  timeout stays a hard bound even when a descendant left the group (`setsid`) and keeps a pipe
+  open.
 - `update::open_url` / `update::launch_settings_update` reap their child (no zombies).
 - `update_ui::run_update_task`: Checking / Verifying / Installing / Restarting / Failed progress
   states are never dropped when the channel is full (only download ticks may be).
