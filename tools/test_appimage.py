@@ -66,11 +66,11 @@ FAKE_TOOL = textwrap.dedent(
 )
 
 
-def write(path: Path, text: str, mode: int | None = None) -> Path:
+def write(path: Path, text: str, mode: int = 0o644) -> Path:
+    """A fixture file with an explicit mode (the listings must not depend on the umask)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
-    if mode is not None:
-        path.chmod(mode)
+    path.chmod(mode)
     return path
 
 
@@ -106,11 +106,12 @@ class AppRunTest(unittest.TestCase):
             self.assertEqual(got, want)
 
     def test_refuses_unsafe_paths(self):
-        for bad in ("/usr/bin/x", "usr/../x", 'usr/bin/x"; rm -rf /', "usr/bin/$x", "usr bin"):
+        for bad in ("/usr/bin/x", "usr/../x", 'usr/bin/x"; rm -rf /', "usr/bin/$x", "usr bin", "usr/bin/x\n"):
             with self.subTest(bad), self.assertRaises(appimage.AppImageError):
                 appimage.apprun(bad)
-        with self.assertRaises(appimage.AppImageError):
-            appimage.apprun("usr/bin/x", dispatch={"a b": "usr/bin/y"})
+        for word in ("a b", "core\n"):
+            with self.assertRaises(appimage.AppImageError):
+                appimage.apprun("usr/bin/x", dispatch={word: "usr/bin/y"})
         with self.assertRaises(appimage.AppImageError):
             appimage.apprun("usr/bin/x", dispatch={"core": "../y"})
 
@@ -125,7 +126,8 @@ class SmallHelpersTest(unittest.TestCase):
         meta = appimage.parse_tarball_name("maprisma-price-watch-0.1.10-x86_64.tar.gz")
         self.assertEqual((meta.slug, meta.version), ("maprisma-price-watch", "0.1.10"))
         self.assertEqual(appimage.parse_tarball_name("maprisma-1.2.3-rc1-x86_64.tar.gz").version, "1.2.3-rc1")
-        for bad in ("maprisma-radio-0.1-x86_64.tar.gz", "maprisma-radio-0.1.0.tar.gz", "Maprisma-1.0.0-x86_64.tar.gz"):
+        for bad in ("maprisma-radio-0.1-x86_64.tar.gz", "maprisma-radio-0.1.0.tar.gz", "Maprisma-1.0.0-x86_64.tar.gz",
+                    "maprisma-radio-0.1.0-x86_64.tar.gz\n"):
             with self.subTest(bad), self.assertRaises(appimage.AppImageError):
                 appimage.parse_tarball_name(bad)
 
@@ -148,7 +150,22 @@ class SmallHelpersTest(unittest.TestCase):
             write(tool, "changed")
             with self.assertRaisesRegex(appimage.AppImageError, "not the pinned file"):
                 appimage.tools()
-            self.assertEqual(appimage.tools(tool=tmp / "other")[0], tmp / "other")  # replacements are unchecked
+            # the pinned file is checked also when it is named explicitly (or through another path)
+            for named in (tool, tmp / "." / "tool"):
+                with self.assertRaisesRegex(appimage.AppImageError, "not the pinned file"):
+                    appimage.tools(tool=named)
+            other = write(tmp / "other", "o")
+            self.assertEqual(appimage.tools(tool=other)[0], other)  # replacements: must exist, not checked
+            with self.assertRaisesRegex(appimage.AppImageError, "missing"):
+                appimage.tools(tool=tmp / "nope")
+            with self.assertRaisesRegex(appimage.AppImageError, "missing"):
+                appimage.tools(tool=other, runtime=tmp / "nope")
+            code, _, err = call(["check-tools", "--tool", str(tmp / "nope"), "--runtime", str(runtime)])
+            self.assertEqual(code, 1)
+            self.assertIn("missing", err)
+            code, _, err = call(["check-tools", "--tool", str(tool)])
+            self.assertEqual(code, 1)
+            self.assertIn("SHA-256 differs", err)
             code, _, err = call(["check-tools"])
             self.assertEqual(code, 1)
             self.assertIn("SHA-256 differs", err)
@@ -294,7 +311,9 @@ class FromTarballTest(unittest.TestCase):
         write(top / "app/lib/libx.so.1", "")
         write(top / f"share/applications/{app_id}.desktop", f"[Desktop Entry]\nName=Theme\nIcon={app_id}\n")
         write(top / f"share/icons/hicolor/scalable/apps/{app_id}.svg", "<svg/>")
+        (top / "share/icons/hicolor/scalable/apps/link.svg").symlink_to(f"{app_id}.svg")
         write(top / "LICENSE", "MIT")
+        self.top = top
         self.archive = self.tmp / "dist/maprisma-theme-0.8.11-x86_64.tar.gz"
         self.archive.parent.mkdir()
         with tarfile.open(self.archive, "w:gz") as tar:
@@ -315,6 +334,7 @@ class FromTarballTest(unittest.TestCase):
             "644 f ./com.maprisma.Theme.desktop ",
             "644 f ./com.maprisma.Theme.svg ",
             "777 l ./.DirIcon com.maprisma.Theme.svg",
+            "777 l ./usr/share/icons/hicolor/scalable/apps/link.svg com.maprisma.Theme.svg",
         ):
             self.assertIn(line, listing)
         self.assertTrue(listing.endswith(THEME_APPRUN))
@@ -331,6 +351,47 @@ class FromTarballTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("used as is", err)
 
+    def retar(self, extra=()):
+        """Rebuild the archive from self.top plus extra (TarInfo, bytes|None) members."""
+        with tarfile.open(self.archive, "w:gz") as tar:
+            tar.add(self.top, arcname=self.top.name)
+            for info, data in extra:
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+
+    @staticmethod
+    def member(name, data=b"x", link=None):
+        info = tarfile.TarInfo(name)
+        if link is not None:
+            info.type, info.linkname = tarfile.SYMTYPE, link
+            return info, None
+        info.size = len(data)
+        return info, data
+
+    def test_unsafe_members_refused(self):
+        kw = dict(tool=self.tool, runtime=self.runtime)
+        top = self.top.name
+        cases = {
+            "parent": [self.member("../evil")],
+            "parent inside": [self.member(f"{top}/../../evil")],
+            "absolute": [self.member("/tmp/evil")],
+            "top-level usr": [self.member("usr/bin/extra")],
+            "escaping symlink": [self.member(f"{top}/app/out", link="../../../../etc/passwd")],
+            "absolute symlink": [self.member(f"{top}/share/abs", link="/etc/passwd")],
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                self.retar(extra)
+                with self.assertRaises((appimage.AppImageError, tarfile.TarError)):
+                    appimage.from_tarball(self.archive, "com.maprisma.Theme", self.out, **kw)
+                self.assertFalse(self.out.exists())
+                self.assertFalse((self.tmp / "evil").exists())
+                self.assertEqual([p.name for p in self.out.parent.iterdir() if p.name.startswith("appimage-")], [])
+
+    def test_app_id_must_be_a_plain_name(self):
+        for bad in ("../../outside", "a/b", "..", ".", "", "com.maprisma.Theme\n", "x y"):
+            with self.subTest(bad), self.assertRaisesRegex(appimage.AppImageError, "plain name"):
+                appimage.from_tarball(self.archive, bad, self.out, tool=self.tool, runtime=self.runtime)
+
     def test_refusals(self):
         kw = dict(tool=self.tool, runtime=self.runtime)
         with self.assertRaisesRegex(appimage.AppImageError, "missing"):
@@ -339,8 +400,12 @@ class FromTarballTest(unittest.TestCase):
             appimage.from_tarball(self.archive, "com.maprisma.Other", self.out, **kw)
         renamed = self.archive.with_name("maprisma-theme-0.8.12-x86_64.tar.gz")
         shutil.copy(self.archive, renamed)
-        with self.assertRaisesRegex(appimage.AppImageError, "has no maprisma-theme-0.8.12/app"):
+        with self.assertRaisesRegex(appimage.AppImageError, "outside maprisma-theme-0.8.12/"):
             appimage.from_tarball(renamed, "com.maprisma.Theme", self.out, **kw)
+        shutil.rmtree(self.top / "app")
+        self.retar()
+        with self.assertRaisesRegex(appimage.AppImageError, "has no maprisma-theme-0.8.11/app"):
+            appimage.from_tarball(self.archive, "com.maprisma.Theme", self.out, **kw)
         code, _, err = call(["from-tarball", str(self.tmp / "bad.tar.gz"), "--app-id", "a", "--out", str(self.out)])
         self.assertEqual(code, 1)
         self.assertIn("release archive", err)

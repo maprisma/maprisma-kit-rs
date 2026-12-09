@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -115,6 +116,19 @@ class HelperTest(unittest.TestCase):
         for url in ("https://github.com/maprisma/maprisma-kit", "https://github.com/x/not-maprisma-kit-rs", None, 3):
             self.assertFalse(bump.is_kit_url(url), url)
 
+    def test_no_trailing_newline_accepted(self):
+        with self.assertRaises(bump.BumpError):
+            bump.parse_version("0.5.0\n")
+        self.assertIsNone(bump.parse_tag("v0.5.0\n"))
+        self.assertFalse(bump.is_kit_url(URL + "\n"))
+        self.assertIsNone(bump.HEADER_RE.match("[dependencies]\n"))
+
+    def test_replace_keys(self):
+        for key, want in (("maprisma-kit:0.5.0", True), (f"{URL}#maprisma-kit:0.5.0", True), (f"{URL}#0.5.0", True),
+                          (f"{URL}.git#maprisma-kit-tray@0.5.0", True), ("serde:1.0.0", False),
+                          ("https://github.com/x/y#serde:1.0.0", False), ("https://github.com/x/y#maprisma-kit-applet:0.5.0", True)):
+            self.assertEqual(bump.replaces_kit(key), want, key)
+
     def test_versions(self):
         self.assertEqual(bump.parse_version("0.10.2"), (0, 10, 2))
         self.assertEqual(bump.parse_tag("v1.2.3"), (1, 2, 3))
@@ -198,15 +212,12 @@ class RewriteTest(unittest.TestCase):
             "other repo": '[dependencies]\nmaprisma-kit = { git = "https://example.com/fork", tag = "v0.4.0" }\n',
             "unknown crate": f'[dependencies]\nmaprisma-kit-x = {{ git = "{URL}", tag = "v0.4.0" }}\n',
             "dotted key": f'[dependencies]\nmaprisma-kit.git = "{URL}"\nmaprisma-kit.tag = "v0.4.0"\n',
-            "two tags in span": f'[dependencies]\nmaprisma-kit = {{ git = "{URL}", tag = "v0.4.0", features = [\n  "x"] }}\n',
+            "two tags in span": f'[dependencies.maprisma-kit]\ngit = "{URL}"\ntag = "v0.4.0"\nmetadata = {{ tag = "v0.1.0" }}\n',
             "downgrade": f'[dependencies]\nmaprisma-kit = {{ git = "{URL}", tag = "v0.6.0" }}\n',
             "invalid toml": "[dependencies\n",
             "rev and tag": f'[dependencies]\nmaprisma-kit = {{ git = "{URL}", tag = "v0.4.0", rev = "abc" }}\n',
             "branch and tag": f'[dependencies]\nmaprisma-kit = {{ git = "{URL}", tag = "v0.4.0", branch = "main" }}\n',
         }
-        cases["two tags in span"] = (
-            f'[dependencies.maprisma-kit]\ngit = "{URL}"\ntag = "v0.4.0"\nmetadata = {{ tag = "v0.1.0" }}\n'
-        )
         for name, text in cases.items():
             with self.subTest(name), self.assertRaises(bump.BumpError):
                 self.rewrite(text)
@@ -259,6 +270,7 @@ class PackageVersionTest(unittest.TestCase):
             "pin without version": ('[package]\nversion = "0.4.0"\n[dependencies]\nmaprisma-kit = { path = ".." }\n', "without a version pin"),
             "dotted package": ('package.version = "0.4.0"\n', "no \\[package\\] table"),
             "string trick": ('[dependencies]\nmaprisma-kit = { path = "..", version = "0.4.0" }\n[package]\nversion = "0.4.0"\ndescription = """\n[dependencies]\nmaprisma-kit = { path = "..", version = "0.4.0" }\n"""\n', "changed more than"),
+            "string pin": ('[package]\nversion = "0.4.0"\n[dependencies]\nmaprisma-kit = "0.4.0"\n', "must be a path dependency"),
             "pin hidden": ('[package]\nversion = "0.4.0"\n[dependencies]\nmaprisma-kit.path = ".."\nmaprisma-kit.version = "0.4.0"\n', "cannot find"),
         }
         for name, (text, message) in cases.items():
@@ -322,9 +334,21 @@ class LockReportTest(unittest.TestCase):
         self.assertIn("still locked", problems[0])
         self.assertEqual(notes, ["lock: removed old 1.0.0"])
 
-    def test_path_locked_kit_is_no_problem(self):
-        lock = self.lock(("maprisma-kit", "0.4.0", ""))
-        self.assertEqual(bump.lock_report(lock, lock, "0.5.0"), ([], []))
+    def test_path_or_foreign_locked_kit_is_a_problem(self):
+        for source, message in (("", "local path"), ("registry+https://github.com/rust-lang/crates.io-index", "not from the kit"),
+                                ("git+https://example.com/fork?tag=v0.5.0#abc", "not from the kit")):
+            with self.subTest(source):
+                lock = self.lock(("maprisma-kit", "0.5.0", source))
+                problems = bump.lock_report(lock, lock, "0.5.0")[1]
+                self.assertEqual(len(problems), 1)
+                self.assertIn(message, problems[0])
+
+    def test_exact_tag_match(self):
+        for tag, ok in (("v0.5.0", True), ("v0.5.0-rc1", False), ("v0.5.01", False), ("v0.5.0.1", False)):
+            for template in ("git+{u}?tag={t}#abc", "git+{u}?tag={t}", "git+{u}?x=1&tag={t}&y=2#abc"):
+                with self.subTest(tag=tag, template=template):
+                    lock = self.lock(("maprisma-kit-tray", "0.5.0", template.format(u=URL, t=tag)))
+                    self.assertEqual(bump.lock_report(lock, lock, "0.5.0")[1] == [], ok)
 
     def test_refresh_reports_a_lock_cargo_left_stale(self):
         tmp = Path(tempfile.mkdtemp())
@@ -499,14 +523,17 @@ class KitCommandsTest(unittest.TestCase):
         path.write_text(path.read_text().replace(bump.STUB_LINE, "- Something."))
         self.commit()
         # every check on its own
-        checks = {
-            "tray/Cargo.toml": ('version = "0.5.0", default', 'version = "0.4.9", default', "pins 0.4.9"),
-            "applet/Cargo.toml": ('path = "..", ', "", "must be a path dependency"),
-            "Cargo.lock": ('name = "maprisma-kit-tray"\nversion = "0.5.0"', 'name = "maprisma-kit-tray"\nversion = "0.4.0"', "Cargo.lock in HEAD"),
-            "CHANGELOG.md": ("## [0.5.0]", "## [0.5.9]", "no [0.5.0] section"),
-        }
-        for rel, (old, new, message) in checks.items():
-            with self.subTest(rel):
+        checks = [
+            ("tray/Cargo.toml", 'version = "0.5.0", default', 'version = "0.4.9", default', "pins 0.4.9"),
+            ("applet/Cargo.toml", 'path = "..", ', "", "must be a path dependency"),
+            ("tray/Cargo.toml", 'maprisma-kit = { path = "..", version = "0.5.0", default-features = false }', 'maprisma-kit = "0.5.0"',
+             "= '0.5.0' must be a path dependency inside the kit"),
+            ("Cargo.lock", 'name = "maprisma-kit-tray"\nversion = "0.5.0"', 'name = "maprisma-kit-tray"\nversion = "0.4.0"', "Cargo.lock in HEAD"),
+            ("Cargo.lock", 'name = "maprisma-kit-applet"\n', 'name = "maprisma-kit-applet2"\n', "Cargo.lock in HEAD has no maprisma-kit-applet entry"),
+            ("CHANGELOG.md", "## [0.5.0]", "## [0.5.9]", "no [0.5.0] section"),
+        ]
+        for rel, old, new, message in checks:
+            with self.subTest(rel=rel, message=message):
                 path = self.kit / rel
                 text = path.read_text()
                 self.assertIn(old, text)
@@ -516,6 +543,17 @@ class KitCommandsTest(unittest.TestCase):
                 path.write_text(text)
                 self.commit(f"fix {rel}")
         self.assertEqual(self.kit_call("tag", "0.5.0")[0], 0)
+        # other (registry) dependencies of a member are fine
+        tray = self.kit / "tray/Cargo.toml"
+        tray.write_text(tray.read_text() + 'serde = "1"\n')
+        self.commit("serde")
+        self.assertEqual(self.kit_call("tag", "0.5.0")[0], 0)
+        # git itself refusing the tag is reported
+        (self.kit / ".git/refs/tags").mkdir(parents=True, exist_ok=True)
+        (self.kit / ".git/refs/tags/v0.5.0.lock").write_text("")
+        code, _, err = self.kit_call("tag", "0.5.0", "--write")
+        self.assertEqual(code, 1)
+        self.assertIn("git tag failed", err)
 
     def test_release_and_tag_need_their_files(self):
         run(["git", "-C", str(self.kit), "rm", "-q", "Cargo.lock"])
@@ -551,6 +589,14 @@ class ConsumersCommandTest(unittest.TestCase):
         run(["git", "-C", str(self.kit), "commit", "-qam", "0.5.0"])
         run(["git", "-C", str(self.kit), "tag", "-a", "v0.5.0", "-m", "0.5.0"])
         self.url = self.kit.as_uri()
+        # an unrelated, unpinned git dependency: its locked commit must stay
+        self.other = self.tmp / "other"
+        write(self.other / "Cargo.toml", '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n')
+        write(self.other / "src/lib.rs", "")
+        run(["git", "init", "-q", "-b", "main", str(self.other)])
+        run(["git", "-C", str(self.other), "add", "-A"])
+        run(["git", "-C", str(self.other), "commit", "-qm", "A"])
+        self.other_a = run(["git", "-C", str(self.other), "rev-parse", "HEAD"]).stdout.strip()
         self.app = self.tmp / "app"
         write(self.app / "Cargo.toml", textwrap.dedent(
             """\
@@ -568,6 +614,7 @@ class ConsumersCommandTest(unittest.TestCase):
 
             [dependencies]
             maprisma-kit = {{ git = "{self.url}", tag = "v0.4.0", features = ["present"] }} # pinned
+            other = {{ git = "{self.other.as_uri()}" }}
             """
         ))
         self.bar = write(self.app / "bar/Cargo.toml", textwrap.dedent(
@@ -588,6 +635,9 @@ class ConsumersCommandTest(unittest.TestCase):
         run(["cargo", "generate-lockfile"], cwd=self.app)
         self.lock = self.app / "Cargo.lock"
         self.assertIn("tag=v0.4.0", self.lock.read_text())
+        self.assertIn(self.other_a, self.lock.read_text())
+        write(self.other / "src/lib.rs", "// B\n")
+        run(["git", "-C", str(self.other), "commit", "-qam", "B"])
         # put v0.5.0 into cargo's git cache, as an app already on it would have
         warm = self.tmp / "warm"
         write(warm / "Cargo.toml", f'[package]\nname = "warm"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nmaprisma-kit = {{ git = "{self.url}", tag = "v0.5.0" }}\n')
@@ -615,6 +665,7 @@ class ConsumersCommandTest(unittest.TestCase):
         lock = self.lock.read_text()
         self.assertNotIn("tag=v0.4.0", lock)
         self.assertEqual(lock.count("tag=v0.5.0"), 2)
+        self.assertIn(self.other_a, lock)  # the unrelated git dependency stayed where it was
         self.assertEqual(out.count("Refreshed"), 1)
         self.assertIn("lock: maprisma-kit 0.5.0", out)
         # the lock now matches the manifests
@@ -640,6 +691,7 @@ class ConsumersCommandTest(unittest.TestCase):
         code, out, _ = self.consumers("0.5.0", str(self.app), "--write", "--online")
         self.assertEqual(code, 0, out)
         self.assertNotIn("tag=v0.4.0", self.lock.read_text())
+        self.assertIn(self.other_a, self.lock.read_text())  # online too, the unrelated git dependency stays
 
     def test_dev_override_skips_lock(self):
         write(self.app / ".cargo/config.toml", f'[patch."{self.url}"]\nmaprisma-kit = {{ path = "{self.kit}" }}\n')
@@ -647,14 +699,46 @@ class ConsumersCommandTest(unittest.TestCase):
         code, out, _ = self.consumers("0.5.0", str(self.app))
         self.assertEqual(code, 0)
         self.assertIn("Skipped", out)
+        self.assertNotIn("Would refresh", out)
         code, out, _ = self.consumers("0.5.0", str(self.app), "--write")
         self.assertEqual(code, 1)
         self.assertIn("dev override", out)
         self.assertEqual(self.lock.read_bytes(), before)
 
-    def test_replace_override_in_cargo_home_skips_lock(self):
-        write(self.home / "config.toml", '[replace]\n"maprisma-kit:0.4.0" = { path = "/x" }\n')
-        self.assertIn("Skipped", self.consumers("0.5.0", str(self.app))[1])
+    def test_patch_in_cargo_home_skips_lock(self):
+        write(self.home / "config.toml", f'[patch."{self.url}"]\nmaprisma-kit = {{ path = "/x" }}\n')
+        out = self.consumers("0.5.0", str(self.app))[1]
+        self.assertIn("Skipped", out)
+        self.assertEqual(out.count("config.toml"), 1)
+
+    def test_override_files_are_listed_once(self):
+        # CARGO_HOME inside the app: its config is both an ancestor config and the home config
+        home = self.app / ".cargo"
+        write(home / "config.toml", f'[patch."{self.url}"]\nmaprisma-kit = {{ path = "/x" }}\n')
+        write(self.app / ".cargo/config", "not [ toml")  # unreadable configs are skipped
+        with mock.patch.dict(os.environ, {"CARGO_HOME": str(home)}):
+            self.assertEqual(bump.kit_overrides(self.app), [home / "config.toml"])
+
+    def test_replace_in_workspace_manifest_skips_lock(self):
+        root = self.app / "Cargo.toml"
+        root.write_text(root.read_text() + f'\n[replace]\n"{self.url}#maprisma-kit:0.4.0" = {{ path = "{self.kit}" }}\n')
+        code, out, _ = self.consumers("0.5.0", str(self.app), "--write")
+        self.assertEqual(code, 1)
+        self.assertIn(f"dev override is active ({root.resolve()})", out)
+
+    def test_cargo_config_of_the_callers_folder_does_not_leak(self):
+        # cargo reads .cargo/config.toml from its working folder: the tool must run it in the app
+        elsewhere = self.tmp / "elsewhere"
+        write(elsewhere / ".cargo/config.toml", f'[patch."{self.url}"]\nmaprisma-kit = {{ path = "{self.kit}" }}\n')
+        old = os.getcwd()
+        os.chdir(elsewhere)
+        self.addCleanup(os.chdir, old)
+        code, out, err = self.consumers("0.5.0", str(self.app), "--write")
+        self.assertEqual(code, 0, out + err)
+        lock = tomllib.loads(self.lock.read_text())
+        kit = [p for p in lock["package"] if p["name"].startswith("maprisma-kit")]
+        self.assertEqual(len(kit), 2)
+        self.assertTrue(all("tag=v0.5.0" in p.get("source", "") for p in kit), kit)
 
     def test_workspace_root(self):
         self.assertEqual(bump.workspace_root(self.main), self.app.resolve())

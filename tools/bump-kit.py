@@ -48,11 +48,11 @@ KIT_PACKAGES = ("maprisma-kit", "maprisma-kit-tray", "maprisma-kit-applet")
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies")
 SKIP_DIRS = {"target", "dist", "vendor", ".git", "node_modules", "build", ".dart_tool", ".flutter-previews"}
 STUB_LINE = "- TODO: describe the changes."
-VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\Z")
+TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\Z")
 # The kit repository, whatever the host (github, a file:// mirror, ...).
-KIT_REPO_RE = re.compile(r"(?:^|[/:])maprisma-kit-rs(?:\.git)?/?$")
-HEADER_RE = re.compile(r"^[ \t]*\[(\[)?(?P<path>[^\[\]]*)\]\]?[ \t]*$")
+KIT_REPO_RE = re.compile(r"(?:^|[/:])maprisma-kit-rs(?:\.git)?/?\Z")
+HEADER_RE = re.compile(r"^[ \t]*\[(\[)?(?P<path>[^\[\]]*)\]\]?[ \t]*\Z")
 _KEY = r"""(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')"""
 ASSIGN_RE = re.compile(rf"^[ \t]*(?P<key>{_KEY}(?:[ \t]*\.[ \t]*{_KEY})*)[ \t]*=")
 TAG_VALUE_RE = re.compile(r"""(?<![\w-])(tag[ \t]*=[ \t]*)(["'])(?P<tag>[^"'\n]*)\2""")
@@ -378,7 +378,7 @@ def _run(argv: list[str], cwd: Path | None = None) -> subprocess.CompletedProces
 
 def workspace_root(manifest: Path) -> Path:
     """Directory of the workspace root manifest (where Cargo.lock lives)."""
-    result = _run(["cargo", "locate-project", "--workspace", "--message-format", "plain", "--offline", "--manifest-path", str(manifest)])
+    result = _run(["cargo", "locate-project", "--workspace", "--message-format", "plain", "--offline", "--manifest-path", str(manifest)], cwd=manifest.parent)
     if result.returncode == 0 and result.stdout.strip():
         return Path(result.stdout.strip()).resolve().parent
     # Fallback (cargo cannot load the workspace): the nearest folder with a Cargo.lock.
@@ -392,29 +392,33 @@ def cargo_home() -> Path:
     return Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
 
 
+def replaces_kit(key: str) -> bool:
+    """A [replace] key (`name:version` or `<git url>#name:version`) that names a kit crate."""
+    url, _, spec = key.rpartition("#")
+    return spec.split(":")[0] in KIT_PACKAGES or (bool(url) and is_kit_url(url))
+
+
+def has_kit_override(doc: dict) -> bool:
+    return any(is_kit_url(url) for url in doc.get("patch") or {}) or any(replaces_kit(key) for key in doc.get("replace") or {})
+
+
 def kit_overrides(root: Path) -> list[Path]:
-    """Cargo config files that cargo reads for `root` and that patch/replace the kit."""
+    """Cargo config files read for `root` (cargo runs there) and its workspace manifest
+    that [patch] or [replace] the kit."""
     hits: list[Path] = []
-    configs = [folder / ".cargo" / name for folder in [root, *root.parents] for name in ("config.toml", "config")]
-    configs += [cargo_home() / "config.toml", cargo_home() / "config"]
-    for config in configs:
-        if not config.is_file():
+    candidates = [folder / ".cargo" / name for folder in [root, *root.parents] for name in ("config.toml", "config")]
+    candidates += [cargo_home() / "config.toml", cargo_home() / "config", root / "Cargo.toml"]
+    seen: set[Path] = set()
+    for path in candidates:
+        if not path.is_file() or path.resolve() in seen:
             continue
+        seen.add(path.resolve())
         try:
-            doc = tomllib.loads(config.read_text(encoding="utf-8"))
+            doc = tomllib.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             continue
-        patch = doc.get("patch") or {}
-        if any(is_kit_url(url) for url in patch) or any(name.split(":")[0] in KIT_PACKAGES for name in doc.get("replace") or {}):
-            hits.append(config)
-    # A [patch] for the kit in the workspace manifest itself is a dev override too.
-    manifest = root / "Cargo.toml"
-    try:
-        doc = tomllib.loads(manifest.read_text(encoding="utf-8"))
-        if any(is_kit_url(url) for url in doc.get("patch") or {}):
-            hits.append(manifest)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        pass
+        if has_kit_override(doc):
+            hits.append(path)
     return hits
 
 
@@ -439,10 +443,16 @@ def lock_report(old: str, new: str, version: str) -> tuple[list[str], list[str]]
     before, after = lock_packages(old), lock_packages(new)
     notes: list[str] = []
     problems: list[str] = []
+    tag_re = re.compile(rf"[?&]tag=v{re.escape(version)}(?=[&#]|\Z)")
     for name, ver, source in after:
-        if name in KIT_PACKAGES and is_kit_url(source.split("+", 1)[-1]):
-            if ver != version or f"tag=v{version}" not in source:
-                problems.append(f"{name} {ver} is still locked from {source}")
+        if name not in KIT_PACKAGES:
+            continue
+        if not source:
+            problems.append(f"{name} {ver} is locked from a local path (a dev override leaked into Cargo.lock)")
+        elif not (source.startswith("git+") and is_kit_url(source[4:])):
+            problems.append(f"{name} {ver} is locked from {source}, not from the kit repository")
+        elif ver != version or not tag_re.search(source):
+            problems.append(f"{name} {ver} is still locked from {source}")
     added = [p for p in after if p not in before]
     removed = [p for p in before if p not in after]
     for name, ver, _ in removed:
@@ -464,9 +474,10 @@ def refresh_lock(root: Path, version: str, online: bool) -> tuple[bool, list[str
     lock = root / "Cargo.lock"
     old = read_text(lock)
     argv = ["cargo", "update", "--workspace", "--manifest-path", str(root / "Cargo.toml")]
-    result = _run(argv + ["--offline"])
+    # cargo reads .cargo/config.toml from its working folder: run it in the workspace
+    result = _run(argv + ["--offline"], cwd=root)
     if result.returncode != 0 and online:
-        result = _run(argv)
+        result = _run(argv, cwd=root)
     if result.returncode != 0:
         last = [line for line in result.stderr.strip().splitlines() if line.strip()][:3]
         hint = "rerun with --online" if not online else "see the cargo error"
@@ -598,6 +609,8 @@ def set_package_version(text: str, version: str, where: str) -> tuple[str, str]:
     spans = _locate_entries(lines, where)
     for table_path, deps in iter_dep_tables(doc):
         for key, spec in deps.items():
+            if isinstance(spec, str) and key in KIT_PACKAGES:
+                raise BumpError(f"{where}: {'.'.join(table_path)}.{key} = {spec!r} must be a path dependency with a version pin")
             if isinstance(spec, dict) and spec.get("package", key) in KIT_PACKAGES and "path" in spec:
                 if "version" not in spec:
                     raise BumpError(f"{where}: {'.'.join(table_path)}.{key} is a path dependency without a version pin")
@@ -625,7 +638,7 @@ def set_lock_versions(text: str, version: str) -> str:
         blocks.append((start, next((j for j in range(start + 1, end) if HEADER_RE.match(lines[j])), end)))
     changed = 0
     for start, end in blocks:
-        body = {m[1]: (j, m[2]) for j in range(start + 1, end) if (m := re.match(r'^(\w+) = "(.*)"$', lines[j]))}
+        body = {m[1]: (j, m[2]) for j in range(start + 1, end) if (m := re.match(r'^(\w+) = "(.*)"\Z', lines[j]))}
         if body.get("name", (0, ""))[1] in KIT_PACKAGES and "source" not in body and "version" in body:
             lines[body["version"][0]] = f'version = "{version}"'
             changed += 1
@@ -737,16 +750,21 @@ def head_problems(root: Path, version: str) -> list[str]:
             problems.append(f"{member.name} version in HEAD is {current}, not {version}")
         for table, deps in iter_dep_tables(doc):
             for key, spec in deps.items():
-                if isinstance(spec, dict) and spec.get("package", key) in KIT_PACKAGES:
+                if isinstance(spec, str) and key in KIT_PACKAGES:
+                    problems.append(f"{member.name}: {'.'.join(table)}.{key} = {spec!r} must be a path dependency inside the kit")
+                elif isinstance(spec, dict) and spec.get("package", key) in KIT_PACKAGES:
                     if "path" not in spec:
                         problems.append(f"{member.name}: {'.'.join(table)}.{key} must be a path dependency inside the kit")
                     elif spec.get("version") != version:
                         problems.append(f"{member.name}: {'.'.join(table)}.{key} pins {spec.get('version')}, not {version}")
     try:
         lock = parse_toml(show("Cargo.lock"), "Cargo.lock")
-        for package in lock.get("package", []):
-            if package.get("name") in KIT_PACKAGES and "source" not in package and package.get("version") != version:
-                problems.append(f"Cargo.lock in HEAD has {package['name']} {package.get('version')}, not {version}")
+        own = {p.get("name"): p.get("version") for p in lock.get("package", []) if p.get("name") in KIT_PACKAGES and "source" not in p}
+        for name in KIT_PACKAGES:
+            if name not in own:
+                problems.append(f"Cargo.lock in HEAD has no {name} entry")
+            elif own[name] != version:
+                problems.append(f"Cargo.lock in HEAD has {name} {own[name]}, not {version}")
     except BumpError as error:
         problems.append(str(error))
     section = changelog_section(_git(root, "show", "HEAD:CHANGELOG.md").stdout, version)

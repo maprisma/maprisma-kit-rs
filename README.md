@@ -183,14 +183,15 @@ Every command is a dry run until `--write` (or `--yes`) is given; nothing is eve
 - `tools/bump-kit.py consumers X.Y.Z <repo>...` — every `maprisma-kit*` git dependency
   `tag = "vA.B.C"` in the repos' `Cargo.toml` files (not in `target/`, `dist/`, `vendor/`) moves to
   `vX.Y.Z`, comments and layout kept; then `cargo update --workspace` refreshes only the kit
-  packages in `Cargo.lock`, offline unless `--online`. Path dependencies on the kit are refused
+  packages in `Cargo.lock` (cargo runs in the app's folder), offline unless `--online`. Path dependencies on the kit are refused
   (use a dev override); while one is active the lock is left alone. `cargo update -p maprisma-kit`
   is not used: it re-resolves libcosmic's unpinned `dbus-settings-bindings` (see the note above).
 - `tools/appimage.py` — the shared AppImage core (pinned appimagetool + runtime check, AppDir top
   files, AppRun, appimagetool, `.sha256`): `from-tarball` for apps with a release tarball, `build`
   for a prepared `usr/` tree, `check-tools`. Apps do not use it yet.
 - `tools/prune-build.sh [--yes]` — optional: shows the size of the shared debug build cache
-  (`/mnt/Data/Build/cargo/debug`) and removes it only with `--yes` while no cargo/rustc runs.
+  (`/mnt/Data/Build/cargo/debug`) and empties it only with `--yes` while no cargo/rustc runs,
+  holding and keeping cargo's `.cargo-build-lock`.
 
 Tests: `python3 -m unittest discover -s tools -p 'test_*.py'` (needs `cargo` and `git`).
 

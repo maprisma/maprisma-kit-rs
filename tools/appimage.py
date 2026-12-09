@@ -43,7 +43,7 @@ import sys
 import tarfile
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 APPS = Path.home() / "Applications"
 TOOL = APPS / "appimagetool-1.9.1-x86_64.AppImage"
@@ -53,7 +53,8 @@ RUNTIME = APPS / "appimage-runtime-20251108-x86_64"
 RUNTIME_SHA = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
 ARCH = "x86_64"
 ICON_SUFFIXES = (".svg", ".png")
-_REL_RE = re.compile(r"^[A-Za-z0-9._+/-]+$")
+_REL_RE = re.compile(r"^[A-Za-z0-9._+/-]+\Z")
+_STEM_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 
 
 class AppImageError(Exception):
@@ -77,12 +78,17 @@ def checked(path: Path, sha: str) -> Path:
     return path
 
 
+def _tool(given: Path | None, pinned: Path, sha: str) -> Path:
+    if given is None or given.resolve() == pinned.resolve():
+        return checked(pinned, sha)  # the pinned file is always checked, also when named explicitly
+    if not given.is_file():
+        raise AppImageError(f"{given} is missing")
+    return given
+
+
 def tools(tool: Path | None = None, runtime: Path | None = None) -> tuple[Path, Path]:
-    """The pinned appimagetool + runtime (checked), or the given replacements (unchecked)."""
-    return (
-        checked(TOOL, TOOL_SHA) if tool is None else tool,
-        checked(RUNTIME, RUNTIME_SHA) if runtime is None else runtime,
-    )
+    """The pinned appimagetool + runtime (SHA-256 checked), or existing replacements (not checked)."""
+    return _tool(tool, TOOL, TOOL_SHA), _tool(runtime, RUNTIME, RUNTIME_SHA)
 
 
 def _relative(path: str, what: str) -> str:
@@ -112,7 +118,7 @@ def apprun(
             'export XDG_DATA_DIRS="$here/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"',
         ]
     for word, target in (dispatch or {}).items():
-        if not re.match(r"^[A-Za-z0-9_-]+$", word):
+        if not re.match(r"^[A-Za-z0-9_-]+\Z", word):
             raise AppImageError(f"dispatch word must be plain: {word!r}")
         lines += [
             f'if [ "${{1:-}}" = {word} ]; then',
@@ -221,7 +227,7 @@ class Tarball:
     version: str
 
 
-TARBALL_RE = re.compile(r"^(?P<slug>[a-z0-9][a-z0-9-]*?)-(?P<version>\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)-x86_64\.tar\.gz$")
+TARBALL_RE = re.compile(r"^(?P<slug>[a-z0-9][a-z0-9-]*?)-(?P<version>\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)-x86_64\.tar\.gz\Z")
 
 
 def parse_tarball_name(name: str) -> Tarball:
@@ -235,20 +241,28 @@ def from_tarball(archive: Path, app_id: str, out: Path, dispatch: dict[str, str]
                  tool: Path | None = None, runtime: Path | None = None, apprun_text: str | None = None) -> str:
     """The release-tarball layout (Maprisma, Chords, Launcher, Playground, Radio, Settings, Theme, Price Watch)."""
     meta = parse_tarball_name(archive.name)
+    if not _STEM_RE.match(app_id) or app_id in (".", ".."):
+        raise AppImageError(f"--app-id must be a plain name like com.maprisma.Radio: {app_id!r}")
     if not archive.is_file():
         raise AppImageError(f"{archive} is missing: build the release tarball first")
     tool_path, runtime_path = tools(tool, runtime)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="appimage-", dir=out.parent) as temp:
+        extract = Path(temp) / "extract"  # its own folder: nothing in the archive can meet usr/ or the AppDir
+        extract.mkdir()
+        top_name = f"{meta.slug}-{meta.version}"
         with tarfile.open(archive) as tar:
-            tar.extractall(temp, filter="data")
-        top = Path(temp) / f"{meta.slug}-{meta.version}"
+            outside = [m.name for m in tar.getmembers() if (parts := PurePosixPath(m.name).parts) and parts[0] != top_name]
+            if outside:
+                raise AppImageError(f"{archive.name} holds entries outside {top_name}/: {', '.join(outside[:3])}")
+            tar.extractall(extract, filter="data")  # refuses absolute paths, `..` and links leaving the folder
+        top = extract / top_name
         for part in ("app", "share", "LICENSE"):
             if not (top / part).exists():
                 raise AppImageError(f"{archive.name} has no {top.name}/{part}")
         usr = Path(temp) / "usr"
         shutil.copytree(top / "app", usr / "lib" / meta.slug, symlinks=True)
-        shutil.copytree(top / "share", usr / "share")
+        shutil.copytree(top / "share", usr / "share", symlinks=True)
         desktop = usr / f"share/applications/{app_id}.desktop"
         icon = usr / f"share/icons/hicolor/scalable/apps/{app_id}.svg"
         text = apprun_text if apprun_text is not None else apprun(f"usr/lib/{meta.slug}/{meta.slug}", dispatch=dispatch)
