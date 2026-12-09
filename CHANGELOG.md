@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - unreleased
+## [0.5.0] - 2026-12-09
 
 All three crates (`maprisma-kit`, `maprisma-kit-tray`, `maprisma-kit-applet`) are 0.5.0 and
 move together with tag `v0.5.0`; `maprisma-kit` and `maprisma-kit-tray` have no other changes.
