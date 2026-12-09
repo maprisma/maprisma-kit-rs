@@ -125,7 +125,43 @@ pub struct Look {
     pub tooltip_icon: String,
     pub tooltip_title: String,
     pub tooltip_body: String,
+    /// Extra folder the host searches for the icon names (an AppImage's or tarball's bundled
+    /// `share/icons`, see [`bundled_icons`]); empty when they are in the icon theme.
+    pub icon_theme_path: String,
     pub menu: MenuItem,
+}
+
+/// The app's bundled icon folder for [`Look::icon_theme_path`] when the icons aren't in the
+/// icon theme: `$APPDIR/usr/share/icons` (AppImage), else `share/icons` or `usr/share/icons`
+/// in the program's folder or up to three folders above it (prefix installs, extracted
+/// tarballs `app/bin/` → `app/share/icons`). A folder counts only when it has
+/// `hicolor/scalable/apps/<marker>.svg`. Empty when none has it.
+pub fn bundled_icons(marker: &str) -> String {
+    let appdir = std::env::var("APPDIR").ok();
+    let exe = std::env::current_exe().ok();
+    find_bundled_icons(appdir.as_deref(), exe.as_deref(), marker)
+}
+
+fn find_bundled_icons(appdir: Option<&str>, exe: Option<&std::path::Path>, marker: &str) -> String {
+    let has = |icons: &std::path::Path| icons.join(format!("hicolor/scalable/apps/{marker}.svg")).is_file();
+    if let Some(dir) = appdir.filter(|d| !d.is_empty()) {
+        let icons = std::path::Path::new(dir).join("usr/share/icons");
+        if has(&icons) {
+            return icons.to_string_lossy().into_owned();
+        }
+    }
+    let Some(mut folder) = exe.and_then(std::path::Path::parent) else { return String::new() };
+    for _ in 0..4 {
+        for sub in ["share/icons", "usr/share/icons"] {
+            let icons = folder.join(sub);
+            if has(&icons) {
+                return icons.to_string_lossy().into_owned();
+            }
+        }
+        let Some(parent) = folder.parent() else { break };
+        folder = parent;
+    }
+    String::new()
 }
 
 /// What the user did with the tray.
@@ -191,6 +227,14 @@ fn layout(item: &MenuItem, depth: i32, names: &[String]) -> Layout {
     (item.id, properties(item, names), children)
 }
 
+/// [item] and everything below it, depth first.
+fn every(item: &MenuItem, visit: &mut impl FnMut(&MenuItem)) {
+    visit(item);
+    for child in &item.children {
+        every(child, visit);
+    }
+}
+
 struct Menu {
     state: Shared,
     tx: mpsc::UnboundedSender<Event>,
@@ -239,8 +283,14 @@ impl Menu {
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs("Unknown menu ID".into()))?;
         Ok((s.revision, layout(item, recursion_depth, &property_names)))
     }
+    /// An empty id list means every entry (dbusmenu spec).
     async fn get_group_properties(&self, ids: Vec<i32>, property_names: Vec<String>) -> Vec<(i32, Props)> {
         let s = self.state.lock().await;
+        if ids.is_empty() {
+            let mut all = vec![];
+            every(&s.look.menu, &mut |i| all.push((i.id, properties(i, &property_names))));
+            return all;
+        }
         ids.iter()
             .filter_map(|id| s.look.menu.find(*id).map(|i| (*id, properties(i, &property_names))))
             .collect()
@@ -310,6 +360,10 @@ impl Item {
     #[zbus(property)]
     async fn icon_pixmap(&self) -> Pixmaps {
         self.state.lock().await.look.icon_pixmap.clone()
+    }
+    #[zbus(property)]
+    async fn icon_theme_path(&self) -> String {
+        self.state.lock().await.look.icon_theme_path.clone()
     }
     #[zbus(property)]
     fn overlay_icon_name(&self) -> &str {
@@ -522,6 +576,35 @@ mod tests {
     }
 
     #[test]
+    fn bundled_icons_are_found_where_installs_put_them() {
+        let root = std::env::temp_dir().join(format!("kit-tray-icons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mark = |icons: &std::path::Path| {
+            let apps = icons.join("hicolor/scalable/apps");
+            std::fs::create_dir_all(&apps).unwrap();
+            std::fs::write(apps.join("app-idle.svg"), "<svg/>").unwrap();
+        };
+        // Extracted tarball: app/bin/tray → app/share/icons.
+        let tarball = root.join("app");
+        mark(&tarball.join("share/icons"));
+        let exe = tarball.join("bin/tray");
+        assert_eq!(find_bundled_icons(None, Some(&exe), "app-idle"), tarball.join("share/icons").to_string_lossy());
+        // Without the marker icon the folder doesn't count.
+        assert_eq!(find_bundled_icons(None, Some(&exe), "other"), "");
+        // AppImage: $APPDIR/usr/share/icons comes first.
+        let appdir = root.join("squashfs");
+        mark(&appdir.join("usr/share/icons"));
+        assert_eq!(
+            find_bundled_icons(Some(appdir.to_str().unwrap()), Some(&exe), "app-idle"),
+            appdir.join("usr/share/icons").to_string_lossy()
+        );
+        // An empty APPDIR is ignored; no program path: nothing.
+        assert_eq!(find_bundled_icons(Some(""), Some(&exe), "app-idle"), tarball.join("share/icons").to_string_lossy());
+        assert_eq!(find_bundled_icons(None, None, "app-idle"), "");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn only_the_needed_signals() {
         let a = Look { id: "x".into(), icon_name: "a".into(), tooltip_title: "T".into(), menu: menu(), ..Default::default() };
         assert_eq!(changes(&a, &a), Changes::default());
@@ -598,6 +681,11 @@ mod tests {
         menu_proxy.call::<_, _, ()>("Event", &(2i32, "clicked", &data, 0u32)).await.unwrap();
         let errors: Vec<i32> = menu_proxy.call("EventGroup", &(vec![(99i32, "clicked", &data, 0u32)],)).await.unwrap();
         assert_eq!(errors, vec![99]);
+        // An empty id list asks for every entry.
+        let all: Vec<(i32, Props)> = menu_proxy.call("GetGroupProperties", &(Vec::<i32>::new(), Vec::<String>::new())).await.unwrap();
+        assert_eq!(all.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5, 6]);
+        let path: String = item.get_property("IconThemePath").await.unwrap();
+        assert_eq!(path, "");
         assert!(events.try_recv().is_err());
         // An update sends NewToolTip and the new text is served.
         let rule = zbus::MatchRule::builder()
