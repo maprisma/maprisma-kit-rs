@@ -66,8 +66,11 @@ impl NameWatch {
                     && args.name().as_str() == self.name
                 {
                     let owner = args.new_owner().as_ref().map(|owner| owner.to_string());
-                    self.last = owner.clone();
-                    return owner;
+                    // A change already seen by `owner()` (queued before it ran) is no change.
+                    if owner != self.last {
+                        self.last = owner.clone();
+                        return owner;
+                    }
                 }
             }
             self.changes = None; // stream ended: poll from now on
@@ -244,27 +247,7 @@ mod tests {
         false
     }
 
-    /// A private dbus-daemon, ended when dropped (also when a test fails).
-    struct Bus(std::process::Child);
-    impl Drop for Bus {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    fn private_bus() -> Option<(Bus, String)> {
-        let mut daemon = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .ok()?;
-        let stdout = daemon.stdout.take();
-        let bus = Bus(daemon);
-        let mut address = String::new();
-        std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout?), &mut address).ok()?;
-        Some((bus, address.trim().to_string()))
-    }
+    use crate::test_bus::private_bus;
 
     async fn plain(address: &str) -> Connection {
         zbus::connection::Builder::address(address).unwrap().build().await.unwrap()
@@ -366,10 +349,7 @@ mod tests {
     /// is restarted (panel restart), without polling.
     #[tokio::test(flavor = "current_thread")]
     async fn re_registers_when_the_watcher_comes_back() {
-        let Some((_bus, address)) = private_bus() else {
-            eprintln!("dbus-daemon not available: skipped");
-            return;
-        };
+        let Some((_bus, address)) = private_bus() else { return };
         let seen = Arc::new(Mutex::new(Vec::new()));
         let watcher = start_watcher(&address, seen.clone()).await;
         let tray = zbus::connection::Builder::address(address.as_str())
@@ -386,5 +366,22 @@ mod tests {
         assert!(wait_for(&seen, 2).await, "registration after restart");
         assert_eq!(*seen.lock().unwrap(), vec!["test.Tray", "test.Tray"]);
         task.abort();
+    }
+
+    /// A change `owner()` already saw (its signal was queued before) is not reported again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn next_skips_a_change_owner_already_saw() {
+        let Some((_bus, address)) = private_bus() else { return };
+        let me = plain(&address).await;
+        let mut watch = NameWatch::new(&me, "test.Watched").await.unwrap();
+        let other = plain(&address).await;
+        other.request_name("test.Watched").await.unwrap();
+        let seen = watch.owner().await;
+        assert!(seen.is_some());
+        let next = tokio::time::timeout(Duration::from_millis(500), watch.next()).await;
+        assert!(next.is_err(), "reported the seen owner again: {next:?}");
+        other.release_name("test.Watched").await.unwrap();
+        let gone = tokio::time::timeout(Duration::from_secs(2), watch.next()).await.unwrap();
+        assert_eq!(gone, None);
     }
 }

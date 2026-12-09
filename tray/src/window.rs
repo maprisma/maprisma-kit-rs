@@ -3,11 +3,8 @@
 //! `Close` method; the tray talks to the window's unique connection, so a close never reaches
 //! a window that took the name meanwhile.
 use std::path::PathBuf;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use zbus::Connection;
 
 /// How the tray reaches the window and starts it.
@@ -21,12 +18,26 @@ pub struct AppWindow {
     /// The program that opens the window, with its arguments (e.g. `--window`).
     pub program: PathBuf,
     pub args: Vec<String>,
-    started: Arc<AtomicBool>,
+    launch: Arc<Mutex<Launch>>,
 }
 
-/// How long a window this tray just started gets to claim its name.
+/// The window program this tray started last and that still runs.
+#[derive(Debug, Default)]
+struct Launch {
+    /// Counts starts, so only the matching child's exit clears `running`.
+    count: u64,
+    running: Option<(u64, Instant)>,
+}
+
+/// How long a window this tray just started gets to claim its name: clicks meanwhile wait for
+/// it (at most this long after the start, not after the click).
 const CLAIM: Duration = Duration::from_secs(2);
 const CLAIM_STEP: Duration = Duration::from_millis(50);
+/// A started window that has not claimed its name this long after its start is not started a
+/// second time (a slow cold start); after it, a click starts the program again.
+const START_LIMIT: Duration = Duration::from_secs(15);
+/// How long `Close` may take (zbus calls have no time limit of their own).
+const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 
 impl AppWindow {
     /// The window of this app: `program` next to the tray's own program, started with `args`.
@@ -44,7 +55,7 @@ impl AppWindow {
             interface: interface.into(),
             program,
             args: args.iter().map(|a| a.to_string()).collect(),
-            started: Arc::new(AtomicBool::new(false)),
+            launch: Arc::new(Mutex::new(Launch::default())),
         }
     }
 
@@ -54,19 +65,25 @@ impl AppWindow {
     pub async fn owner(&self, connection: &Connection) -> Option<zbus::names::OwnedUniqueName> {
         let dbus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
         let name: zbus::names::BusName<'_> = self.bus.as_str().try_into().ok()?;
-        for _ in 0..(CLAIM.as_millis() / CLAIM_STEP.as_millis()) {
+        loop {
             if let Ok(owner) = dbus.get_name_owner(name.clone()).await {
                 return Some(owner);
             }
-            if !self.started.load(Ordering::Relaxed) {
+            if !self.started_within(CLAIM) {
                 return None;
             }
             tokio::time::sleep(CLAIM_STEP).await;
         }
-        None
     }
 
-    /// Whether the window is open (or being started by this tray).
+    /// Whether a window program this tray started is still running and was started at most
+    /// `limit` ago.
+    fn started_within(&self, limit: Duration) -> bool {
+        let launch = self.launch.lock().unwrap_or_else(|e| e.into_inner());
+        launch.running.is_some_and(|(_, at)| at.elapsed() < limit)
+    }
+
+    /// Whether the window is open (waits for a window this tray just started).
     pub async fn is_open(&self, connection: &Connection) -> bool {
         self.owner(connection).await.is_some()
     }
@@ -94,14 +111,22 @@ impl AppWindow {
         }
     }
 
+    /// A hanging window must not stop the tray: the call gets [`CLOSE_LIMIT`].
     async fn close_owner(&self, connection: &Connection, owner: &str) {
-        if let Ok(proxy) = zbus::Proxy::new(connection, owner, self.path.as_str(), self.interface.as_str()).await {
-            let _ = proxy.call::<_, _, ()>("Close", &()).await;
-        }
+        let call = async {
+            let proxy = zbus::Proxy::new(connection, owner, self.path.as_str(), self.interface.as_str()).await?;
+            proxy.call::<_, _, ()>("Close", &()).await
+        };
+        let _ = tokio::time::timeout(CLOSE_LIMIT, call).await;
     }
 
-    /// Starts the window's program and reaps it (on tokio, no extra thread).
+    /// Starts the window's program and reaps it (on tokio, no extra thread). Not again while
+    /// the one started last still runs and is younger than [`START_LIMIT`] (a slow start).
     fn start(&self) {
+        let mut launch = self.launch.lock().unwrap_or_else(|e| e.into_inner());
+        if launch.running.is_some_and(|(_, at)| at.elapsed() < START_LIMIT) {
+            return;
+        }
         let Ok(mut child) = tokio::process::Command::new(&self.program)
             .args(&self.args)
             .stdin(std::process::Stdio::null())
@@ -109,11 +134,17 @@ impl AppWindow {
         else {
             return;
         };
-        self.started.store(true, Ordering::Relaxed);
-        let started = self.started.clone();
+        launch.count += 1;
+        let count = launch.count;
+        launch.running = Some((count, Instant::now()));
+        drop(launch);
+        let shared = self.launch.clone();
         tokio::spawn(async move {
             let _ = child.wait().await;
-            started.store(false, Ordering::Relaxed);
+            let mut launch = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if launch.running.is_some_and(|(n, _)| n == count) {
+                launch.running = None;
+            }
         });
     }
 }
@@ -130,6 +161,7 @@ async fn maprisma_present(_connection: &Connection, _owner: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct Window {
         closed: Arc<AtomicBool>,
@@ -141,28 +173,43 @@ mod tests {
         }
     }
 
+    /// A window whose `Close` never answers.
+    struct Stuck;
+    #[zbus::interface(name = "test.Window")]
+    impl Stuck {
+        async fn close(&self) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn connect(address: &str) -> Connection {
+        zbus::connection::Builder::address(address).unwrap().build().await.unwrap()
+    }
+
+    async fn serve<T: zbus::object_server::Interface>(address: &str, window: T) -> Connection {
+        zbus::connection::Builder::address(address)
+            .unwrap()
+            .serve_at("/Window", window)
+            .unwrap()
+            .name("test.App.Window")
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+    }
+
+    fn marker(name: &str) -> PathBuf {
+        let marker = std::env::temp_dir().join(format!("kit-tray-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        marker
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn toggle_closes_the_open_window_and_starts_a_missing_one() {
-        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        else {
-            return;
-        };
-        let mut address = String::new();
-        std::io::BufRead::read_line(&mut std::io::BufReader::new(daemon.stdout.take().unwrap()), &mut address).unwrap();
-        let connect = || async { zbus::connection::Builder::address(address.trim()).unwrap().build().await.unwrap() };
-        let tray = connect().await;
-        let marker = std::env::temp_dir().join(format!("kit-tray-window-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
-        let window = AppWindow::new(
-            "test.App.Window",
-            "/Window",
-            "test.Window",
-            PathBuf::from("touch"),
-            &[marker.to_str().unwrap()],
-        );
+        let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
+        let tray = connect(&address).await;
+        let marker = marker("window");
+        let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("touch"), &[marker.to_str().unwrap()]);
         // Nothing open: toggle starts the program.
         window.toggle(&tray).await;
         for _ in 0..40 {
@@ -175,21 +222,49 @@ mod tests {
         std::fs::remove_file(&marker).unwrap();
         // An open window: toggle calls its Close.
         let closed = Arc::new(AtomicBool::new(false));
-        let app = zbus::connection::Builder::address(address.trim())
-            .unwrap()
-            .serve_at("/Window", Window { closed: closed.clone() })
-            .unwrap()
-            .name("test.App.Window")
-            .unwrap()
-            .build()
-            .await
-            .unwrap();
+        let _app = serve(&address, Window { closed: closed.clone() }).await;
         assert!(window.is_open(&tray).await);
         window.toggle(&tray).await;
         assert!(closed.load(Ordering::Relaxed));
         assert!(!marker.exists(), "no second start while open");
-        drop(app);
-        let _ = daemon.kill();
-        let _ = daemon.wait();
+    }
+
+    /// A window that starts slowly (no name after [`CLAIM`]) is not started a second time.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_start_is_not_started_twice() {
+        let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
+        let tray = connect(&address).await;
+        let marker = marker("slow");
+        let script = format!("echo x >> '{}'; sleep 6", marker.display());
+        let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("sh"), &["-c", &script]);
+        window.toggle(&tray).await;
+        window.toggle(&tray).await; // waits out CLAIM, then must not start again
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let starts = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(starts, 1);
+    }
+
+    /// With nothing started, a missing window is reported at once (no [`CLAIM`] wait).
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_wait_without_a_start() {
+        let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
+        let tray = connect(&address).await;
+        let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("true"), &[]);
+        let begun = Instant::now();
+        assert!(!window.is_open(&tray).await);
+        assert!(begun.elapsed() < Duration::from_millis(500));
+    }
+
+    /// A window that never answers `Close` holds the tray up for [`CLOSE_LIMIT`] at most.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stuck_window_does_not_stop_the_tray() {
+        let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
+        let tray = connect(&address).await;
+        let _app = serve(&address, Stuck).await;
+        let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("true"), &[]);
+        let begun = Instant::now();
+        tokio::time::timeout(CLOSE_LIMIT * 3, window.close(&tray)).await.expect("close hung");
+        assert!(begun.elapsed() >= CLOSE_LIMIT - Duration::from_millis(100));
     }
 }

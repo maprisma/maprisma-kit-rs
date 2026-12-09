@@ -47,13 +47,21 @@ pub enum Kind {
 }
 
 /// One menu entry; the root's children are the menu. Ids must be unique (the root is 0).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Labels are plain text (an `_` shows as itself, no mnemonics).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuItem {
     pub id: i32,
     pub label: String,
     pub enabled: bool,
     pub kind: Kind,
     pub children: Vec<MenuItem>,
+}
+
+/// An enabled, empty entry with id 0 (so `Look::default()` has a usable root).
+impl Default for MenuItem {
+    fn default() -> Self {
+        Self { id: 0, label: String::new(), enabled: true, kind: Kind::Normal, children: vec![] }
+    }
 }
 
 impl MenuItem {
@@ -202,23 +210,23 @@ fn owned<T: Into<Variant<'static>>>(value: T) -> OwnedValue {
 /// The dbusmenu properties of one entry, only [names] when given.
 fn properties(item: &MenuItem, names: &[String]) -> Props {
     let mut props = Props::new();
-    props.insert("label".into(), owned(item.label.clone()));
+    // `_` marks a mnemonic in dbusmenu: double it so labels show as written.
+    props.insert("label".into(), owned(item.label.replace('_', "__")));
     props.insert("enabled".into(), owned(item.enabled));
     props.insert("visible".into(), owned(true));
-    if !item.children.is_empty() {
-        props.insert("children-display".into(), owned("submenu"));
-    }
-    match item.kind {
-        Kind::Normal => {}
-        Kind::Separator => {
-            props.insert("type".into(), owned("separator"));
-        }
-        Kind::Check(on) | Kind::Radio(on) => {
-            let kind = if matches!(item.kind, Kind::Check(_)) { "checkmark" } else { "radio" };
-            props.insert("toggle-type".into(), owned(kind));
-            props.insert("toggle-state".into(), owned(i32::from(on)));
-        }
-    }
+    // Every property is always sent (defaults too), so a host updating an entry in place
+    // drops an old submenu arrow or check box.
+    let submenu = if item.children.is_empty() { "" } else { "submenu" };
+    props.insert("children-display".into(), owned(submenu));
+    let kind = if item.kind == Kind::Separator { "separator" } else { "standard" };
+    props.insert("type".into(), owned(kind));
+    let (toggle, state) = match item.kind {
+        Kind::Check(on) => ("checkmark", i32::from(on)),
+        Kind::Radio(on) => ("radio", i32::from(on)),
+        Kind::Normal | Kind::Separator => ("", -1),
+    };
+    props.insert("toggle-type".into(), owned(toggle));
+    props.insert("toggle-state".into(), owned(state));
     if !names.is_empty() {
         props.retain(|key, _| names.contains(key));
     }
@@ -335,18 +343,20 @@ impl Menu {
         }
         errors
     }
-    /// Tells the app (it may read fresh state and update the menu); the layout stays as it is
-    /// for this showing (`false`), an update sends `LayoutUpdated` anyway.
+    /// Tells the app (it may read fresh state and update the menu) and asks the host to fetch
+    /// this (sub)menu again (`true`): `LayoutUpdated` only names the root, and hosts (Plasma)
+    /// would keep showing a submenu they fetched before.
     async fn about_to_show(&self, id: i32) -> bool {
         let _ = self.tx.send(Event::MenuOpened(id));
-        false
+        true
     }
-    /// One [`Event::MenuOpened`] for the group (its first known id, else 0).
+    /// One [`Event::MenuOpened`] for the group (its first known id, else 0); every known id
+    /// needs an update (see `about_to_show`).
     async fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
         let s = self.state.lock().await;
         let first = ids.iter().copied().find(|id| s.look.menu.find(*id).is_some()).unwrap_or(0);
         let _ = self.tx.send(Event::MenuOpened(first));
-        (vec![], ids.into_iter().filter(|id| s.look.menu.find(*id).is_none()).collect())
+        ids.into_iter().partition(|id| s.look.menu.find(*id).is_some())
     }
     #[zbus(signal)]
     async fn layout_updated(emitter: &SignalEmitter<'_>, revision: u32, parent: i32) -> zbus::Result<()>;
@@ -376,10 +386,14 @@ impl Item {
     async fn status(&self) -> &str {
         self.state.lock().await.look.status.as_str()
     }
+    /// `i` (INT32) as in KDE's org.kde.StatusNotifierItem.xml, which hosts check.
     #[zbus(property)]
-    fn window_id(&self) -> u32 {
+    fn window_id(&self) -> i32 {
         0
     }
+    /// Plasma (Wayland) sends an activation token before a click; the window is raised with
+    /// `maprisma_kit::present` instead, so it is only accepted (no error reply).
+    fn provide_xdg_activation_token(&self, _token: String) {}
     #[zbus(property)]
     async fn icon_name(&self) -> String {
         self.state.lock().await.look.icon_name.clone()
@@ -477,11 +491,21 @@ fn changes(before: &Look, after: &Look) -> Changes {
     }
 }
 
-/// The running tray: change what it shows with [`Tray::update`].
+/// The running tray: change what it shows with [`Tray::update`]. Dropping the last copy ends
+/// the watcher registration (the connection and bus name go with it).
 #[derive(Clone)]
 pub struct Tray {
     connection: Connection,
     state: Shared,
+    _registration: Arc<Registration>,
+}
+
+struct Registration(tokio::task::AbortHandle);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Tray {
@@ -496,20 +520,20 @@ impl Tray {
     }
 
     /// Changes the look and sends the signals the change needs; nothing when nothing changed.
+    /// The lock is held while the signals go out, so two updates never send them crossed
+    /// (hosts take `NewStatus`'s argument as the status).
     pub async fn update(&self, change: impl FnOnce(&mut Look)) -> zbus::Result<()> {
-        let (what, revision, status) = {
-            let mut s = self.state.lock().await;
-            let before = s.look.clone();
-            change(&mut s.look);
-            // Fixed for the tray's life (hosts read them once).
-            s.look.id = before.id.clone();
-            s.look.category = before.category.clone();
-            let what = changes(&before, &s.look);
-            if what.menu {
-                s.revision = s.revision.wrapping_add(1);
-            }
-            (what, s.revision, s.look.status)
-        };
+        let mut s = self.state.lock().await;
+        let before = s.look.clone();
+        change(&mut s.look);
+        // Fixed for the tray's life (hosts read them once).
+        s.look.id = before.id.clone();
+        s.look.category = before.category.clone();
+        let what = changes(&before, &s.look);
+        if what.menu {
+            s.revision = s.revision.wrapping_add(1);
+        }
+        let (revision, status) = (s.revision, s.look.status);
         let item = SignalEmitter::new(&self.connection, ITEM_PATH)?;
         if what.title {
             Item::new_title(&item).await?;
@@ -535,7 +559,7 @@ impl Tray {
 
 /// Serves the tray under [bus_name] on the session bus and keeps it registered with the
 /// StatusNotifierWatcher. `Ok(None)` when another process already owns [bus_name] (one tray
-/// per session: this one should end).
+/// per session: this one should end); other failures (bad name, no bus) are errors.
 pub async fn start(bus_name: &str, look: Look) -> zbus::Result<Option<(Tray, mpsc::UnboundedReceiver<Event>)>> {
     start_on(zbus::connection::Builder::session()?, bus_name, look).await
 }
@@ -553,16 +577,18 @@ pub async fn start_on(
         .serve_at(MENU_PATH, Menu { state: state.clone(), tx })?
         .build()
         .await?;
-    if connection
-        .request_name_with_flags(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into())
-        .await
-        .is_err()
-    {
-        return Ok(None);
+    match connection.request_name_with_flags(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into()).await {
+        Ok(_) => {}
+        Err(zbus::Error::NameTaken) => return Ok(None),
+        Err(error) => return Err(error),
     }
-    tokio::spawn(watch::keep_registered(connection.clone(), bus_name.to_string()));
-    Ok(Some((Tray { connection, state }, rx)))
+    let task = tokio::spawn(watch::keep_registered(connection.clone(), bus_name.to_string()));
+    let registration = Arc::new(Registration(task.abort_handle()));
+    Ok(Some((Tray { connection, state, _registration: registration }, rx)))
 }
+
+#[cfg(test)]
+mod test_bus;
 
 #[cfg(test)]
 mod tests {
@@ -591,6 +617,16 @@ mod tests {
         assert_eq!((p["toggle-type"].clone(), p["toggle-state"].clone()), (owned("radio"), owned(1i32)));
         let p = properties(m.find(6).unwrap(), &[]);
         assert_eq!((p["toggle-type"].clone(), p["toggle-state"].clone(), p["enabled"].clone()), (owned("checkmark"), owned(0i32), owned(false)));
+        // Defaults are sent too, so an entry updated in place loses an old arrow or check box.
+        let p = properties(m.find(1).unwrap(), &[]);
+        assert_eq!(p["type"], owned("standard"));
+        assert_eq!((p["toggle-type"].clone(), p["toggle-state"].clone()), (owned(""), owned(-1i32)));
+        assert_eq!(p["children-display"], owned(""));
+        // `_` is literal (dbusmenu mnemonics need it doubled).
+        let p = properties(&MenuItem::item(9, "work_desk"), &[]);
+        assert_eq!(p["label"], owned("work__desk"));
+        // A default root is enabled (else hosts grey out the whole menu).
+        assert!(Look::default().menu.enabled);
         // Only the asked-for names.
         let p = properties(m.find(1).unwrap(), &["label".into()]);
         assert_eq!(p.keys().collect::<Vec<_>>(), vec!["label"]);
@@ -671,7 +707,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn serves_clicks_menu_and_updates_on_a_bus() {
         use futures_util::StreamExt;
-        let Some((mut daemon, address)) = private_bus() else { return };
+        let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
         let builder = || zbus::connection::Builder::address(address.as_str()).unwrap();
         let look = Look {
             id: "maprisma-test".into(),
@@ -700,6 +736,11 @@ mod tests {
             .unwrap();
         let id: String = item.get_property("Id").await.unwrap();
         assert_eq!(id, "maprisma-test");
+        // WindowId is INT32 ("i") as in KDE's interface XML.
+        let props = zbus::fdo::PropertiesProxy::builder(&host).destination("test.Tray").unwrap().path(ITEM_PATH).unwrap().build().await.unwrap();
+        let all = props.get_all(zbus::names::InterfaceName::from_static_str("org.kde.StatusNotifierItem").unwrap()).await.unwrap();
+        assert_eq!(all["WindowId"].value_signature().to_string(), "i");
+        item.call::<_, _, ()>("ProvideXdgActivationToken", &("token",)).await.unwrap();
         let category: String = item.get_property("Category").await.unwrap();
         assert_eq!(category, "ApplicationStatus", "the default");
         let tip: (String, Pixmaps, String, String) = item.get_property("ToolTip").await.unwrap();
@@ -722,9 +763,12 @@ mod tests {
         assert_eq!(path, "");
         assert!(events.try_recv().is_err());
         // Opening and closing the menu.
-        let _: bool = menu_proxy.call("AboutToShow", &(0i32,)).await.unwrap();
-        assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
-        let _: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(vec![99i32, 3],)).await.unwrap();
+        // The host fetches the (sub)menu again, so a changed submenu never shows stale.
+        let refetch: bool = menu_proxy.call("AboutToShow", &(3i32,)).await.unwrap();
+        assert!(refetch);
+        assert_eq!(events.recv().await, Some(Event::MenuOpened(3)));
+        let group: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(vec![99i32, 3],)).await.unwrap();
+        assert_eq!(group, (vec![3], vec![99]));
         assert_eq!(events.recv().await, Some(Event::MenuOpened(3)));
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "opened", &data, 0u32)).await.unwrap();
         assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
@@ -748,18 +792,34 @@ mod tests {
         tray.update(|l| l.menu.children[0].label = "Close".into()).await.unwrap();
         let (rev2, _): (u32, Layout) = menu_proxy.call("GetLayout", &(0i32, -1i32, Vec::<String>::new())).await.unwrap();
         assert_ne!(rev1, rev2);
-        let _ = daemon.kill();
-        let _ = daemon.wait();
-    }
-
-    fn private_bus() -> Option<(std::process::Child, String)> {
-        let mut daemon = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .ok()?;
-        let mut address = String::new();
-        std::io::BufRead::read_line(&mut std::io::BufReader::new(daemon.stdout.take()?), &mut address).ok()?;
-        Some((daemon, address.trim().to_string()))
+        // A status change sends NewStatus with the new status, a menu change LayoutUpdated.
+        tray.update(|l| {
+            l.status = Status::NeedsAttention;
+            l.menu.children[0].label = "Open".into();
+        })
+        .await
+        .unwrap();
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(2), signals.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(signal.header().member().unwrap().as_str(), "NewStatus");
+        assert_eq!(signal.body().deserialize::<String>().unwrap(), "NeedsAttention");
+        let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).member("LayoutUpdated").unwrap().build();
+        let mut layout_signals = zbus::MessageStream::for_match_rule(rule, &host, Some(8)).await.unwrap();
+        tray.update(|l| l.menu.children[0].label = "Show".into()).await.unwrap();
+        let signal = tokio::time::timeout(std::time::Duration::from_secs(2), layout_signals.next()).await.unwrap().unwrap().unwrap();
+        let (revision, parent): (u32, i32) = signal.body().deserialize().unwrap();
+        assert_eq!((revision, parent), (rev2 + 2, 0));
+        // Dropping the tray frees its bus name for a new one.
+        drop((tray, events));
+        let mut again = None;
+        for _ in 0..40 {
+            again = start_on(builder(), "test.Tray", Look::default()).await.unwrap();
+            if again.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(again.is_some(), "the bus name stayed taken");
+        // A bad bus name is an error, not "another tray runs".
+        assert!(start_on(builder(), "no-dot", Look::default()).await.is_err());
     }
 }
