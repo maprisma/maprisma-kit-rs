@@ -1,0 +1,22 @@
+[package]
+name = "maprisma-kit-tray"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "The shared StatusNotifierItem tray (item, dbusmenu, watcher registration, window toggle) for Maprisma apps on KDE Plasma and Hyprland bars"
+repository = "https://github.com/maprisma/maprisma-kit-rs"
+
+[features]
+default = ["present"]
+# "Open" raises an open window on Hyprland and KDE (maprisma-kit's `present`).
+present = ["dep:maprisma-kit"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["process", "rt", "sync", "time", "macros"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+maprisma-kit = { path = "..", version = "0.4.0", default-features = false, features = ["present"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
