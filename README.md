@@ -25,12 +25,38 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 
 ```toml
 [dependencies]
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.3.1" }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.4.0" }
 ```
 
 ```rust
 use maprisma_kit::{AppInfo, corners, desktop, look, present, shot, voice, window_size};
 ```
+
+### Tray icon (`maprisma-kit-tray`)
+
+```toml
+[dependencies]
+maprisma-kit-tray = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.4.0" }
+# without the window helper's raising (no libcosmic): default-features = false
+```
+
+```rust
+use maprisma_kit_tray::{Event, Kind, Look, MenuItem, Status, start, window::AppWindow};
+
+let look = Look { id: "maprisma-app".into(), title: "App".into(), icon_name: "app".into(),
+    menu: MenuItem::root(vec![MenuItem::item(1, "Open"), MenuItem::item(2, "Quit")]), ..Default::default() };
+let Some((tray, mut events)) = start("com.maprisma.App.Tray", look).await? else { return Ok(()) };
+while let Some(event) = events.recv().await {
+    match event {
+        Event::Activate { .. } => { /* toggle the window */ }
+        Event::Menu(2) => break,
+        _ => {}
+    }
+}
+```
+
+Give each menu id one meaning in every menu state: a click is resolved after the menu may have
+changed.
 
 ### COSMIC theme updates (`corners::system_theme_update`)
 

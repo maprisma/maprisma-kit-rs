@@ -4,6 +4,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- New crate `maprisma-kit-tray` (folder `tray/`, same repository and tag): the StatusNotifierItem
+  tray every Maprisma Rust tray shares, replacing 21 copies of the same D-Bus code.
+  - `start(bus_name, look)`: serves `org.kde.StatusNotifierItem` and `com.canonical.dbusmenu`,
+    one tray per bus name (`Ok(None)` when another runs), registered with the
+    StatusNotifierWatcher and again after a panel restart.
+  - `Look` (id, category, title, status, icons and pixmaps, attention icon, tooltip with its own
+    icon or pixmap, bundled icon folder, menu) and `Tray::update(|look| ..)`, which sends only the
+    signals a change needs (per-submenu `LayoutUpdated`, never crossed between two updates).
+  - `MenuItem` / `Kind` (normal, separator, check, radio); labels are plain text (`_` shown
+    as written); every dbusmenu property is always sent.
+  - `Event` (`#[non_exhaustive]`): clicks, middle click, scroll, menu entries, and one
+    `MenuOpened` / `MenuClosed` per opening.
+  - `bundled_icons(marker)`: the icon folder of an AppImage or tarball install.
+  - `watch::NameWatch`, `watch::keep_registered`, `watch::FileStamp`.
+  - `window::AppWindow` (feature `present`, default): toggles, opens, raises and closes the app's
+    window from its tray, with a time limit on `Close`, no second start of a slow-starting
+    window, and `raise(connection, owner)`.
+
+### Changed
+
+- The repository is a Cargo workspace (`maprisma-kit` and `maprisma-kit-tray`).
+
 ## [0.3.1] - 2026-12-08
 
 ### Added
