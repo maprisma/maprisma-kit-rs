@@ -43,9 +43,21 @@ impl NameWatch {
 
     /// The current owner's unique name (asks the bus).
     pub async fn owner(&mut self) -> Option<String> {
-        let owner = self.query().await;
-        self.last = owner.clone();
-        owner
+        // Changes queued until the answer are already in it: `next` reports only later ones.
+        // Dropping queued ones may drop one newer than the answer, so ask again until none was.
+        loop {
+            let owner = self.query().await;
+            let mut dropped = false;
+            if let Some(changes) = self.changes.as_mut() {
+                while let Some(Some(_)) = futures_util::FutureExt::now_or_never(changes.next()) {
+                    dropped = true;
+                }
+            }
+            if !dropped {
+                self.last = owner.clone();
+                return owner;
+            }
+        }
     }
 
     async fn query(&self) -> Option<String> {
@@ -383,5 +395,15 @@ mod tests {
         other.release_name("test.Watched").await.unwrap();
         let gone = tokio::time::timeout(Duration::from_secs(2), watch.next()).await.unwrap();
         assert_eq!(gone, None);
+        // Several changes queued before owner() (gone, then a new owner) are not replayed.
+        let third = plain(&address).await;
+        third.request_name("test.Watched").await.unwrap();
+        third.release_name("test.Watched").await.unwrap();
+        let fourth = plain(&address).await;
+        fourth.request_name("test.Watched").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(watch.owner().await, Some(fourth.unique_name().unwrap().to_string()));
+        let next = tokio::time::timeout(Duration::from_millis(500), watch.next()).await;
+        assert!(next.is_err(), "replayed an old change: {next:?}");
     }
 }

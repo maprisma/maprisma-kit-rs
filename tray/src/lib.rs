@@ -139,7 +139,8 @@ pub struct Look {
     pub tooltip_title: String,
     pub tooltip_body: String,
     /// Extra folder the host searches for the icon names (an AppImage's or tarball's bundled
-    /// `share/icons`, see [`bundled_icons`]); empty when they are in the icon theme.
+    /// `share/icons`, see [`bundled_icons`]); empty when they are in the icon theme. Fixed for
+    /// the tray's life (set it in the look given to [`start`]).
     pub icon_theme_path: String,
     pub menu: MenuItem,
 }
@@ -347,15 +348,19 @@ impl Menu {
     /// this (sub)menu again (`true`): `LayoutUpdated` only names the root, and hosts (Plasma)
     /// would keep showing a submenu they fetched before.
     async fn about_to_show(&self, id: i32) -> bool {
+        if self.state.lock().await.look.menu.find(id).is_none() {
+            return false;
+        }
         let _ = self.tx.send(Event::MenuOpened(id));
         true
     }
-    /// One [`Event::MenuOpened`] for the group (its first known id, else 0); every known id
-    /// needs an update (see `about_to_show`).
+    /// One [`Event::MenuOpened`] for the group (its first known id; none without one); every
+    /// known id needs an update (see `about_to_show`).
     async fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
         let s = self.state.lock().await;
-        let first = ids.iter().copied().find(|id| s.look.menu.find(*id).is_some()).unwrap_or(0);
-        let _ = self.tx.send(Event::MenuOpened(first));
+        if let Some(first) = ids.iter().copied().find(|id| s.look.menu.find(*id).is_some()) {
+            let _ = self.tx.send(Event::MenuOpened(first));
+        }
         ids.into_iter().partition(|id| s.look.menu.find(*id).is_some())
     }
     #[zbus(signal)]
@@ -430,7 +435,11 @@ impl Item {
     async fn tool_tip(&self) -> (String, Pixmaps, String, String) {
         let s = self.state.lock().await;
         let look = &s.look;
-        let icon = if look.tooltip_icon.is_empty() { look.icon_name.clone() } else { look.tooltip_icon.clone() };
+        let icon = if look.tooltip_icon.is_empty() && look.tooltip_pixmap.is_empty() {
+            look.icon_name.clone() // the bar icon, unless the tooltip has a picture of its own
+        } else {
+            look.tooltip_icon.clone()
+        };
         (icon, look.tooltip_pixmap.clone(), look.tooltip_title.clone(), look.tooltip_body.clone())
     }
     #[zbus(property)]
@@ -473,6 +482,7 @@ struct Changes {
     status: bool,
     tooltip: bool,
     menu: bool,
+    submenus: Vec<i32>,
 }
 
 fn changes(before: &Look, after: &Look) -> Changes {
@@ -486,9 +496,25 @@ fn changes(before: &Look, after: &Look) -> Changes {
             || before.tooltip_body != after.tooltip_body
             || before.tooltip_icon != after.tooltip_icon
             || before.tooltip_pixmap != after.tooltip_pixmap
-            || (before.tooltip_icon.is_empty() && before.icon_name != after.icon_name),
+            || (before.tooltip_icon.is_empty()
+                && before.tooltip_pixmap.is_empty()
+                && after.tooltip_pixmap.is_empty()
+                && before.icon_name != after.icon_name),
         menu: before.menu != after.menu,
+        submenus: changed_submenus(&before.menu, &after.menu),
     }
+}
+
+/// The submenus (not the root) whose entries differ: each gets its own `LayoutUpdated`, as
+/// hosts (Plasma) refetch only the named parent.
+fn changed_submenus(before: &MenuItem, after: &MenuItem) -> Vec<i32> {
+    let mut ids = vec![];
+    every(after, &mut |item| {
+        if item.id != 0 && !item.children.is_empty() && before.find(item.id).map(|b| &b.children) != Some(&item.children) {
+            ids.push(item.id);
+        }
+    });
+    ids
 }
 
 /// The running tray: change what it shows with [`Tray::update`]. Dropping the last copy ends
@@ -497,6 +523,9 @@ fn changes(before: &Look, after: &Look) -> Changes {
 pub struct Tray {
     connection: Connection,
     state: Shared,
+    /// Taken for a whole update, signals included, so two updates never send theirs crossed;
+    /// `state` itself is only held for the change (hosts' property reads go on meanwhile).
+    updates: Arc<Mutex<()>>,
     _registration: Arc<Registration>,
 }
 
@@ -520,20 +549,24 @@ impl Tray {
     }
 
     /// Changes the look and sends the signals the change needs; nothing when nothing changed.
-    /// The lock is held while the signals go out, so two updates never send them crossed
-    /// (hosts take `NewStatus`'s argument as the status).
+    /// Updates run one after the other, signals included (hosts take `NewStatus`'s argument as
+    /// the status, so crossed signals would leave a wrong one).
     pub async fn update(&self, change: impl FnOnce(&mut Look)) -> zbus::Result<()> {
-        let mut s = self.state.lock().await;
-        let before = s.look.clone();
-        change(&mut s.look);
-        // Fixed for the tray's life (hosts read them once).
-        s.look.id = before.id.clone();
-        s.look.category = before.category.clone();
-        let what = changes(&before, &s.look);
-        if what.menu {
-            s.revision = s.revision.wrapping_add(1);
-        }
-        let (revision, status) = (s.revision, s.look.status);
+        let _one_at_a_time = self.updates.lock().await;
+        let (what, revision, status) = {
+            let mut s = self.state.lock().await;
+            let before = s.look.clone();
+            change(&mut s.look);
+            // Fixed for the tray's life (hosts read them once).
+            s.look.id = before.id.clone();
+            s.look.category = before.category.clone();
+            s.look.icon_theme_path = before.icon_theme_path.clone();
+            let what = changes(&before, &s.look);
+            if what.menu {
+                s.revision = s.revision.wrapping_add(1);
+            }
+            (what, s.revision, s.look.status)
+        };
         let item = SignalEmitter::new(&self.connection, ITEM_PATH)?;
         if what.title {
             Item::new_title(&item).await?;
@@ -551,7 +584,11 @@ impl Tray {
             Item::new_tool_tip(&item).await?;
         }
         if what.menu {
-            Menu::layout_updated(&SignalEmitter::new(&self.connection, MENU_PATH)?, revision, 0).await?;
+            let menu = SignalEmitter::new(&self.connection, MENU_PATH)?;
+            Menu::layout_updated(&menu, revision, 0).await?;
+            for id in &what.submenus {
+                Menu::layout_updated(&menu, revision, *id).await?;
+            }
         }
         Ok(())
     }
@@ -584,7 +621,8 @@ pub async fn start_on(
     }
     let task = tokio::spawn(watch::keep_registered(connection.clone(), bus_name.to_string()));
     let registration = Arc::new(Registration(task.abort_handle()));
-    Ok(Some((Tray { connection, state, _registration: registration }, rx)))
+    let updates = Arc::new(Mutex::new(()));
+    Ok(Some((Tray { connection, state, updates, _registration: registration }, rx)))
 }
 
 #[cfg(test)]
@@ -700,6 +738,16 @@ mod tests {
         let mut b = a.clone();
         b.title = "New".into();
         assert_eq!(changes(&a, &b), Changes { title: true, ..Default::default() });
+        // A changed submenu is named (hosts refetch only the named parent).
+        let mut b = a.clone();
+        b.menu.children[2].children[1].kind = Kind::Radio(true);
+        assert_eq!(changes(&a, &b), Changes { menu: true, submenus: vec![3], ..Default::default() });
+        // A tooltip with a picture of its own doesn't follow the bar icon.
+        let mut p = a.clone();
+        p.tooltip_pixmap = vec![(1, 1, vec![255, 0, 0, 0])];
+        let mut q = p.clone();
+        q.icon_name = "b".into();
+        assert_eq!(changes(&p, &q), Changes { icon: true, ..Default::default() });
     }
 
     /// The whole round trip on a private bus: properties, a click, a menu entry, an update
@@ -770,11 +818,17 @@ mod tests {
         let group: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(vec![99i32, 3],)).await.unwrap();
         assert_eq!(group, (vec![3], vec![99]));
         assert_eq!(events.recv().await, Some(Event::MenuOpened(3)));
+        // Unknown ids: no refetch, no event.
+        let refetch: bool = menu_proxy.call("AboutToShow", &(99i32,)).await.unwrap();
+        assert!(!refetch);
+        let group: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(vec![99i32],)).await.unwrap();
+        assert_eq!(group, (vec![], vec![99]));
+        let _: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(Vec::<i32>::new(),)).await.unwrap();
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "opened", &data, 0u32)).await.unwrap();
         assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "closed", &data, 0u32)).await.unwrap();
         assert_eq!(events.recv().await, Some(Event::MenuClosed(0)));
-        assert!(events.try_recv().is_err());
+        assert!(events.try_recv().is_err(), "an unknown id sent an event");
         // An update sends NewToolTip and the new text is served.
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -808,6 +862,21 @@ mod tests {
         let signal = tokio::time::timeout(std::time::Duration::from_secs(2), layout_signals.next()).await.unwrap().unwrap().unwrap();
         let (revision, parent): (u32, i32) = signal.body().deserialize().unwrap();
         assert_eq!((revision, parent), (rev2 + 2, 0));
+        // A submenu change also names the submenu.
+        tray.update(|l| l.menu.children[2].children[1].kind = Kind::Radio(true)).await.unwrap();
+        let mut parents = vec![];
+        for _ in 0..2 {
+            let signal = tokio::time::timeout(std::time::Duration::from_secs(2), layout_signals.next()).await.unwrap().unwrap().unwrap();
+            parents.push(signal.body().deserialize::<(u32, i32)>().unwrap().1);
+        }
+        assert_eq!(parents, vec![0, 3]);
+        // The tooltip's own picture is not hidden behind the bar icon's name.
+        tray.update(|l| l.tooltip_pixmap = vec![(1, 1, vec![255, 0, 0, 0])]).await.unwrap();
+        let tip: (String, Pixmaps, String, String) = item.get_property("ToolTip").await.unwrap();
+        assert_eq!((tip.0.as_str(), tip.1.len()), ("", 1));
+        // The icon folder is fixed for the tray's life.
+        tray.update(|l| l.icon_theme_path = "/elsewhere".into()).await.unwrap();
+        assert_eq!(tray.look().await.icon_theme_path, "");
         // Dropping the tray frees its bus name for a new one.
         drop((tray, events));
         let mut again = None;

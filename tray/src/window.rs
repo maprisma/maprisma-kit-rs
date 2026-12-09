@@ -21,12 +21,30 @@ pub struct AppWindow {
     launch: Arc<Mutex<Launch>>,
 }
 
-/// The window program this tray started last and that still runs.
+/// The window program this tray started last, while it has not shown up on the bus yet.
 #[derive(Debug, Default)]
 struct Launch {
     /// Counts starts, so only the matching child's exit clears `running`.
     count: u64,
     running: Option<(u64, Instant)>,
+}
+
+impl Launch {
+    fn begin(&mut self) -> u64 {
+        self.count += 1;
+        self.running = Some((self.count, Instant::now()));
+        self.count
+    }
+    /// Start `count`'s program ended: only it clears the record (not an older one's exit).
+    fn ended(&mut self, count: u64) {
+        if self.running.is_some_and(|(n, _)| n == count) {
+            self.running = None;
+        }
+    }
+    /// The window showed up or was closed: the start is over.
+    fn settled(&mut self) {
+        self.running = None;
+    }
 }
 
 /// How long a window this tray just started gets to claim its name: clicks meanwhile wait for
@@ -67,6 +85,7 @@ impl AppWindow {
         let name: zbus::names::BusName<'_> = self.bus.as_str().try_into().ok()?;
         loop {
             if let Ok(owner) = dbus.get_name_owner(name.clone()).await {
+                self.lock().settled();
                 return Some(owner);
             }
             if !self.started_within(CLAIM) {
@@ -79,8 +98,11 @@ impl AppWindow {
     /// Whether a window program this tray started is still running and was started at most
     /// `limit` ago.
     fn started_within(&self, limit: Duration) -> bool {
-        let launch = self.launch.lock().unwrap_or_else(|e| e.into_inner());
-        launch.running.is_some_and(|(_, at)| at.elapsed() < limit)
+        self.lock().running.is_some_and(|(_, at)| at.elapsed() < limit)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Launch> {
+        self.launch.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether the window is open (waits for a window this tray just started).
@@ -113,6 +135,7 @@ impl AppWindow {
 
     /// A hanging window must not stop the tray: the call gets [`CLOSE_LIMIT`].
     async fn close_owner(&self, connection: &Connection, owner: &str) {
+        self.lock().settled();
         let call = async {
             let proxy = zbus::Proxy::new(connection, owner, self.path.as_str(), self.interface.as_str()).await?;
             proxy.call::<_, _, ()>("Close", &()).await
@@ -123,7 +146,7 @@ impl AppWindow {
     /// Starts the window's program and reaps it (on tokio, no extra thread). Not again while
     /// the one started last still runs and is younger than [`START_LIMIT`] (a slow start).
     fn start(&self) {
-        let mut launch = self.launch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut launch = self.lock();
         if launch.running.is_some_and(|(_, at)| at.elapsed() < START_LIMIT) {
             return;
         }
@@ -134,17 +157,12 @@ impl AppWindow {
         else {
             return;
         };
-        launch.count += 1;
-        let count = launch.count;
-        launch.running = Some((count, Instant::now()));
+        let count = launch.begin();
         drop(launch);
         let shared = self.launch.clone();
         tokio::spawn(async move {
             let _ = child.wait().await;
-            let mut launch = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if launch.running.is_some_and(|(n, _)| n == count) {
-                launch.running = None;
-            }
+            shared.lock().unwrap_or_else(|e| e.into_inner()).ended(count);
         });
     }
 }
@@ -235,7 +253,7 @@ mod tests {
         let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
         let tray = connect(&address).await;
         let marker = marker("slow");
-        let script = format!("echo x >> '{}'; sleep 6", marker.display());
+        let script = format!("echo x >> '{}'; sleep 3", marker.display());
         let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("sh"), &["-c", &script]);
         window.toggle(&tray).await;
         window.toggle(&tray).await; // waits out CLAIM, then must not start again
@@ -243,6 +261,58 @@ mod tests {
         let starts = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
         let _ = std::fs::remove_file(&marker);
         assert_eq!(starts, 1);
+    }
+
+    /// An older start's exit leaves a newer start's record; a window seen on the bus ends it.
+    #[test]
+    fn only_the_matching_start_is_cleared() {
+        let mut launch = Launch::default();
+        let first = launch.begin();
+        let second = launch.begin();
+        launch.ended(first);
+        assert_eq!(launch.running.map(|(n, _)| n), Some(second));
+        launch.ended(second);
+        assert!(launch.running.is_none());
+        launch.begin();
+        launch.settled();
+        assert!(launch.running.is_none());
+    }
+
+    /// A click waits for a started window until [`CLAIM`] after the start, not after the click.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_claim_wait_counts_from_the_start() {
+        let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
+        let tray = connect(&address).await;
+        let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("sleep"), &["4"]);
+        window.start();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let begun = Instant::now();
+        assert!(!window.is_open(&tray).await);
+        let waited = begun.elapsed();
+        assert!(waited < Duration::from_millis(1000), "waited {waited:?}");
+        assert!(waited >= Duration::from_millis(300), "did not wait at all: {waited:?}");
+    }
+
+    /// A window that showed up and went away again is started anew by the next click, even
+    /// while its program still ends.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closed_window_starts_again_while_its_program_ends() {
+        let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
+        let tray = connect(&address).await;
+        let marker = marker("again");
+        let script = format!("echo x >> '{}'; sleep 3", marker.display());
+        let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("sh"), &["-c", &script]);
+        window.start();
+        let closed = Arc::new(AtomicBool::new(false));
+        let app = serve(&address, Window { closed: closed.clone() }).await;
+        assert!(window.is_open(&tray).await);
+        drop(app); // the window went away; its program (sleep) still runs
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        window.toggle(&tray).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let starts = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(starts, 2);
     }
 
     /// With nothing started, a missing window is reported at once (no [`CLAIM`] wait).
