@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `tools/check-appimage.py`: checks that each app's `packaging/appimage.py` is a byte-identical
+  copy of `tools/appimage.py` (same idea as the Dart kit's `check-runner.py`); exit 1 on a
+  difference, a symlink, or a missing copy next to a `packaging/build-appimage.py`; `--write`
+  replaces differing, symlinked and missing copies. Tests in `tools/test_check_appimage.py`.
+
 ## [0.6.0] - 2026-12-09
 
 All three crates move together with tag `v0.6.0`; `maprisma-kit-tray` and

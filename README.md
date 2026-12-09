@@ -190,7 +190,12 @@ Every command is a dry run until `--write` (or `--yes`) is given; nothing is eve
   is not used: it re-resolves libcosmic's unpinned `dbus-settings-bindings` (see the note above).
 - `tools/appimage.py` — the shared AppImage core (pinned appimagetool + runtime check, AppDir top
   files, AppRun, appimagetool, `.sha256`): `from-tarball` for apps with a release tarball, `build`
-  for a prepared `usr/` tree, `check-tools`. Apps do not use it yet.
+  for a prepared `usr/` tree, `check-tools`. Apps carry a byte-identical copy as
+  `packaging/appimage.py`; their `packaging/build-appimage.py` is a thin caller with the app's own
+  values (it imports the copy next to it).
+- `tools/check-appimage.py <app repos…>` — reports per app whether `packaging/appimage.py` is there
+  and byte-identical to `tools/appimage.py` (exit 1 on a difference, a symlink, or a missing copy in
+  an app that has `packaging/build-appimage.py`); `--write` copies the kit's file over first.
 - `tools/prune-build.sh [--yes]` — optional: shows the size of the shared debug build cache
   (`/mnt/Data/Build/cargo/debug`) and empties it only with `--yes` while no cargo/rustc runs,
   holding and keeping cargo's `.cargo-build-lock`.
