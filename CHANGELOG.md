@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `skin` (feature `skin`, not default): the six App Skins shared by the Rust apps (`KEY`,
+  `SKINS`, `normalize`, `Style` + `style` + `Style::palette`, `label(skin, tr)`, `alpha`,
+  `theme`, `set_app_theme`, `apply_window`, `card` / `sub_card` / `pill` and
+  `card_colors` / `sub_card_colors` / `pill_colors`, `swatch` with `SwatchShape`); feature
+  `skin-applet` adds `apply_popup`. Colours and alphas are those of Maprisma Lights.
+
 ## [0.5.0] - 2026-12-09
 
 All three crates (`maprisma-kit`, `maprisma-kit-tray`, `maprisma-kit-applet`) are 0.5.0 and

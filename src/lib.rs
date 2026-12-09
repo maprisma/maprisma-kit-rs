@@ -18,6 +18,8 @@
 //!   or KDE from a tray helper.
 //! - [`voice`] (`voice`): Shared `maprisma-voice` discovery, status queries, dictation event
 //!   sessions, and perceptual microphone level / 5-bar waveform helpers.
+//! - [`skin`] (`skin`, `skin-applet`): The six App Skins (Native, Synthwave, Cozy, Terminal,
+//!   Disco, Zen): colours, themes, card/sub-card/pill styles, swatches, applet popups.
 //! - [`update`] (`update`): Shared self-update, desktop compatibility ("Update needed"), and
 //!   atomic AppImage replacement without `libcosmic` or third-party TLS stacks.
 //! - [`update_ui`] (`update-ui`): `libcosmic` header badge, menu, settings section, and progress
@@ -36,6 +38,8 @@ pub mod look;
 pub mod present;
 #[cfg(feature = "shot")]
 pub mod shot;
+#[cfg(feature = "skin")]
+pub mod skin;
 #[cfg(feature = "update")]
 pub mod update;
 #[cfg(feature = "update-ui")]

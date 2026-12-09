@@ -16,6 +16,8 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 | `shot-ui` *(default)* | `maprisma_kit::shot` | `shot`, `libcosmic` | `is_shot_key` F12 shortcut matcher and `note_overlay` widget builder using caller-supplied `ShotLabels` and callbacks (no hardcoded translations). |
 | `present` *(default)* | `maprisma_kit::present` | `zbus`, `tokio` | Raises and un-minimizes an already-open Wayland window on Hyprland (`hyprctl`) or KDE (one-off KWin script over D-Bus) from a tray helper. |
 | `voice` *(default)* | `maprisma_kit::voice` | `serde_json`, `tokio` | Shared `maprisma-voice` discovery, bounded `status --json` queries, `dictate --events` streaming sessions, and perceptual mic level / 5-bar waveform helpers. |
+| `skin` | `maprisma_kit::skin` | `corners` | The six App Skins (`native`, `synthwave`, `cozy`, `terminal`, `disco`, `zen`; key `"skin"`): `normalize`, `style` colours + `palette`, `label` through the app's own `tr`, `theme` / `set_app_theme` / `apply_window`, `card` / `sub_card` / `pill` styles and their colours, `swatch` with `SwatchShape::{Pill, Round, Small}`. |
+| `skin-applet` | `maprisma_kit::skin::apply_popup` | `skin`, `libcosmic/applet` | Applet popups in the skin or corners theme. |
 
 `maprisma_kit::AppInfo` lets callers pass app identity (`id`, `name`, optional `file_prefix`, optional absolute `pictures_dir_override`) explicitly.
 
