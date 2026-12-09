@@ -258,6 +258,27 @@ fn every(item: &MenuItem, visit: &mut impl FnMut(&MenuItem)) {
 struct Menu {
     state: Shared,
     tx: mpsc::UnboundedSender<Event>,
+    /// The last `MenuOpened` sent: hosts announce one opening twice (Plasma: `AboutToShow` and
+    /// an `opened` event), the app hears it once.
+    opened: std::sync::Mutex<Option<(i32, std::time::Instant)>>,
+}
+
+/// Announcements of the same entry's opening this close together are one opening.
+const SAME_OPENING: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl Menu {
+    fn opened(&self, id: i32) {
+        let mut last = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|(seen, at)| seen == id && at.elapsed() < SAME_OPENING) {
+            return;
+        }
+        *last = Some((id, std::time::Instant::now()));
+        let _ = self.tx.send(Event::MenuOpened(id));
+    }
+    fn closed(&self, id: i32) {
+        *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = self.tx.send(Event::MenuClosed(id));
+    }
 }
 
 impl Menu {
@@ -268,12 +289,8 @@ impl Menu {
             "clicked" if item.enabled && item.kind != Kind::Separator && id != 0 => {
                 let _ = self.tx.send(Event::Menu(id));
             }
-            "opened" => {
-                let _ = self.tx.send(Event::MenuOpened(id));
-            }
-            "closed" => {
-                let _ = self.tx.send(Event::MenuClosed(id));
-            }
+            "opened" => self.opened(id),
+            "closed" => self.closed(id),
             _ => {}
         }
         true
@@ -351,7 +368,7 @@ impl Menu {
         if self.state.lock().await.look.menu.find(id).is_none() {
             return false;
         }
-        let _ = self.tx.send(Event::MenuOpened(id));
+        self.opened(id);
         true
     }
     /// One [`Event::MenuOpened`] for the group (its first known id; none without one); every
@@ -359,7 +376,7 @@ impl Menu {
     async fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
         let s = self.state.lock().await;
         if let Some(first) = ids.iter().copied().find(|id| s.look.menu.find(*id).is_some()) {
-            let _ = self.tx.send(Event::MenuOpened(first));
+            self.opened(first);
         }
         ids.into_iter().partition(|id| s.look.menu.find(*id).is_some())
     }
@@ -611,7 +628,7 @@ pub async fn start_on(
     let (tx, rx) = mpsc::unbounded_channel();
     let connection = builder
         .serve_at(ITEM_PATH, Item { state: state.clone(), tx: tx.clone() })?
-        .serve_at(MENU_PATH, Menu { state: state.clone(), tx })?
+        .serve_at(MENU_PATH, Menu { state: state.clone(), tx, opened: Default::default() })?
         .build()
         .await?;
     match connection.request_name_with_flags(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into()).await {
@@ -815,19 +832,28 @@ mod tests {
         let refetch: bool = menu_proxy.call("AboutToShow", &(3i32,)).await.unwrap();
         assert!(refetch);
         assert_eq!(events.recv().await, Some(Event::MenuOpened(3)));
+        menu_proxy.call::<_, _, ()>("Event", &(3i32, "closed", &data, 0u32)).await.unwrap();
+        assert_eq!(events.recv().await, Some(Event::MenuClosed(3)));
         let group: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(vec![99i32, 3],)).await.unwrap();
         assert_eq!(group, (vec![3], vec![99]));
         assert_eq!(events.recv().await, Some(Event::MenuOpened(3)));
+        menu_proxy.call::<_, _, ()>("Event", &(3i32, "closed", &data, 0u32)).await.unwrap();
+        assert_eq!(events.recv().await, Some(Event::MenuClosed(3)));
         // Unknown ids: no refetch, no event.
         let refetch: bool = menu_proxy.call("AboutToShow", &(99i32,)).await.unwrap();
         assert!(!refetch);
         let group: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(vec![99i32],)).await.unwrap();
         assert_eq!(group, (vec![], vec![99]));
         let _: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(Vec::<i32>::new(),)).await.unwrap();
+        // Plasma: AboutToShow(0) and an "opened" event for one opening: heard once.
+        let _: bool = menu_proxy.call("AboutToShow", &(0i32,)).await.unwrap();
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "opened", &data, 0u32)).await.unwrap();
         assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "closed", &data, 0u32)).await.unwrap();
         assert_eq!(events.recv().await, Some(Event::MenuClosed(0)));
+        // Closed and opened again: a new opening.
+        menu_proxy.call::<_, _, ()>("Event", &(0i32, "opened", &data, 0u32)).await.unwrap();
+        assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
         assert!(events.try_recv().is_err(), "an unknown id sent an event");
         // An update sends NewToolTip and the new text is served.
         let rule = zbus::MatchRule::builder()

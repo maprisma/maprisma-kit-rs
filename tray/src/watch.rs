@@ -24,14 +24,18 @@ pub struct NameWatch {
 }
 
 impl NameWatch {
-    /// Subscribes before anyone asks for the current owner, so no change is missed.
+    /// Subscribes before anyone asks for the current owner, so no change is missed; starts from
+    /// the owner at that moment (so `next` reports the first real change, e.g. an open window
+    /// closing, without an `owner()` call first).
     pub async fn new(connection: &Connection, name: &'static str) -> zbus::Result<Self> {
         let dbus = DBusProxy::new(connection).await?;
         let changes = dbus
             .receive_name_owner_changed_with_args(&[(0, name)])
             .await
             .ok();
-        Ok(Self { dbus, name, changes, last: None })
+        let mut watch = Self { dbus, name, changes, last: None };
+        watch.last = watch.query().await;
+        Ok(watch)
     }
 
     /// As if the signal stream could not be set up: the polling fallback.
@@ -405,5 +409,18 @@ mod tests {
         assert_eq!(watch.owner().await, Some(fourth.unique_name().unwrap().to_string()));
         let next = tokio::time::timeout(Duration::from_millis(500), watch.next()).await;
         assert!(next.is_err(), "replayed an old change: {next:?}");
+    }
+
+    /// A watch made while the name is owned reports its owner going away (no owner() first).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_watch_starts_from_the_current_owner() {
+        let Some((_bus, address)) = private_bus() else { return };
+        let other = plain(&address).await;
+        other.request_name("test.Open").await.unwrap();
+        let me = plain(&address).await;
+        let mut watch = NameWatch::new(&me, "test.Open").await.unwrap();
+        other.release_name("test.Open").await.unwrap();
+        let gone = tokio::time::timeout(Duration::from_secs(2), watch.next()).await;
+        assert_eq!(gone, Ok(None));
     }
 }

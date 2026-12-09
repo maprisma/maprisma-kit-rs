@@ -126,6 +126,12 @@ impl AppWindow {
         }
     }
 
+    /// Brings the window with this unique connection to the front (for apps that call the
+    /// window themselves first, e.g. a `Show` method, and then raise that same window).
+    pub async fn raise(&self, connection: &Connection, owner: &str) {
+        maprisma_present(connection, owner).await;
+    }
+
     /// Closes the window when it is open.
     pub async fn close(&self, connection: &Connection) {
         if let Some(owner) = self.owner(connection).await {
