@@ -114,6 +114,9 @@ impl Status {
 pub struct Look {
     /// The item's id (`maprisma-<app>`); fixed for the tray's life.
     pub id: String,
+    /// `ApplicationStatus` (when empty), `Communications`, `SystemServices` or `Hardware`;
+    /// fixed for the tray's life.
+    pub category: String,
     pub title: String,
     pub status: Status,
     /// A theme icon name; empty when [`Look::icon_pixmap`] carries the pixels.
@@ -355,8 +358,9 @@ struct Item {
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
 impl Item {
     #[zbus(property)]
-    fn category(&self) -> &str {
-        "ApplicationStatus"
+    async fn category(&self) -> String {
+        let category = &self.state.lock().await.look.category;
+        if category.is_empty() { "ApplicationStatus".into() } else { category.clone() }
     }
     #[zbus(property)]
     async fn id(&self) -> String {
@@ -494,8 +498,9 @@ impl Tray {
             let mut s = self.state.lock().await;
             let before = s.look.clone();
             change(&mut s.look);
-            let id = before.id.clone();
-            s.look.id = id; // fixed for the tray's life
+            // Fixed for the tray's life (hosts read them once).
+            s.look.id = before.id.clone();
+            s.look.category = before.category.clone();
             let what = changes(&before, &s.look);
             if what.menu {
                 s.revision = s.revision.wrapping_add(1);
@@ -689,6 +694,8 @@ mod tests {
             .unwrap();
         let id: String = item.get_property("Id").await.unwrap();
         assert_eq!(id, "maprisma-test");
+        let category: String = item.get_property("Category").await.unwrap();
+        assert_eq!(category, "ApplicationStatus", "the default");
         let tip: (String, Pixmaps, String, String) = item.get_property("ToolTip").await.unwrap();
         assert_eq!((tip.0.as_str(), tip.2.as_str(), tip.3.as_str()), ("icon", "Test", "idle"));
         item.call::<_, _, ()>("Activate", &(3i32, 4i32)).await.unwrap();
