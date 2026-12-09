@@ -175,6 +175,11 @@ pub enum Event {
     Scroll { delta: i32, orientation: String },
     /// A menu entry was clicked (its id).
     Menu(i32),
+    /// The host is about to show the menu or a submenu (`AboutToShow`, `AboutToShowGroup`, an
+    /// `opened` event), with that entry's id (0: the menu): a moment to read fresh state.
+    MenuOpened(i32),
+    /// The menu or a submenu was closed (a `closed` event), with that entry's id.
+    MenuClosed(i32),
 }
 
 struct State {
@@ -244,8 +249,17 @@ impl Menu {
     async fn dispatch(&self, id: i32, event: &str) -> bool {
         let s = self.state.lock().await;
         let Some(item) = s.look.menu.find(id) else { return false };
-        if event == "clicked" && item.enabled && item.kind != Kind::Separator && id != 0 {
-            let _ = self.tx.send(Event::Menu(id));
+        match event {
+            "clicked" if item.enabled && item.kind != Kind::Separator && id != 0 => {
+                let _ = self.tx.send(Event::Menu(id));
+            }
+            "opened" => {
+                let _ = self.tx.send(Event::MenuOpened(id));
+            }
+            "closed" => {
+                let _ = self.tx.send(Event::MenuClosed(id));
+            }
+            _ => {}
         }
         true
     }
@@ -315,11 +329,17 @@ impl Menu {
         }
         errors
     }
-    async fn about_to_show(&self, _id: i32) -> bool {
+    /// Tells the app (it may read fresh state and update the menu); the layout stays as it is
+    /// for this showing (`false`), an update sends `LayoutUpdated` anyway.
+    async fn about_to_show(&self, id: i32) -> bool {
+        let _ = self.tx.send(Event::MenuOpened(id));
         false
     }
+    /// One [`Event::MenuOpened`] for the group (its first known id, else 0).
     async fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
         let s = self.state.lock().await;
+        let first = ids.iter().copied().find(|id| s.look.menu.find(*id).is_some()).unwrap_or(0);
+        let _ = self.tx.send(Event::MenuOpened(first));
         (vec![], ids.into_iter().filter(|id| s.look.menu.find(*id).is_none()).collect())
     }
     #[zbus(signal)]
@@ -686,6 +706,16 @@ mod tests {
         assert_eq!(all.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5, 6]);
         let path: String = item.get_property("IconThemePath").await.unwrap();
         assert_eq!(path, "");
+        assert!(events.try_recv().is_err());
+        // Opening and closing the menu.
+        let _: bool = menu_proxy.call("AboutToShow", &(0i32,)).await.unwrap();
+        assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
+        let _: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(vec![99i32, 3],)).await.unwrap();
+        assert_eq!(events.recv().await, Some(Event::MenuOpened(3)));
+        menu_proxy.call::<_, _, ()>("Event", &(0i32, "opened", &data, 0u32)).await.unwrap();
+        assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
+        menu_proxy.call::<_, _, ()>("Event", &(0i32, "closed", &data, 0u32)).await.unwrap();
+        assert_eq!(events.recv().await, Some(Event::MenuClosed(0)));
         assert!(events.try_recv().is_err());
         // An update sends NewToolTip and the new text is served.
         let rule = zbus::MatchRule::builder()
