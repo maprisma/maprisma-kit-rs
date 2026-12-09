@@ -164,8 +164,9 @@ fn find_bundled_icons(appdir: Option<&str>, exe: Option<&std::path::Path>, marke
     String::new()
 }
 
-/// What the user did with the tray.
+/// What the user did with the tray. More kinds may come: match with a `_` arm.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// Left click (`Activate`).
     Activate { x: i32, y: i32 },
