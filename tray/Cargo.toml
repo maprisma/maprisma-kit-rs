@@ -1,6 +1,6 @@
 [package]
 name = "maprisma-kit-tray"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -16,7 +16,7 @@ present = ["dep:maprisma-kit"]
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["process", "rt", "sync", "time", "macros"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-maprisma-kit = { path = "..", version = "0.5.0", default-features = false, features = ["present"], optional = true }
+maprisma-kit = { path = "..", version = "0.6.0", default-features = false, features = ["present"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

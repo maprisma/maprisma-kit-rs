@@ -4,10 +4,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-09
+
+All three crates move together with tag `v0.6.0`; `maprisma-kit-tray` and
+`maprisma-kit-applet` have no other changes.
 
 ### Added
 
+- Maintainer tools: `tools/bump-kit.py` (`release` / `tag` / `consumers`: lockstep versions,
+  strict tag checks, consumer `tag = "vX.Y.Z"` rewrites with a kit-only Cargo.lock refresh),
+  `tools/appimage.py` (shared AppImage assembly with the pinned appimagetool 1.9.1 and runtime
+  20251108; `build` and `from-tarball`), and `tools/prune-build.sh` (optional cleanup of the
+  shared cargo debug build folder; refuses while cargo runs).
 - `skin` (feature `skin`, not default): the six App Skins shared by the Rust apps (`KEY`,
   `SKINS`, `normalize`, `Style` + `style` + `Style::palette`, `label(skin, tr)`, `alpha`,
   `theme`, `set_app_theme`, `apply_window`, `card` / `sub_card` / `pill` and

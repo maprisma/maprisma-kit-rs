@@ -27,7 +27,7 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 
 ```toml
 [dependencies]
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.5.0" }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.6.0" }
 ```
 
 ```rust
@@ -38,7 +38,7 @@ use maprisma_kit::{AppInfo, corners, desktop, look, present, shot, voice, window
 
 ```toml
 [dependencies]
-maprisma-kit-tray = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.5.0" }
+maprisma-kit-tray = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.6.0" }
 # without the window helper's raising (no libcosmic): default-features = false
 ```
 
@@ -68,7 +68,7 @@ its own applet binary, its state rules and its translations.
 
 ```toml
 [dependencies]
-maprisma-kit-applet = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.5.0" }
+maprisma-kit-applet = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.6.0" }
 # a bar crate shared with an SNI tray: default-features = false (std helpers only), and the
 # app's `applet` feature turns on "maprisma-kit-applet/applet"; "multi-window" if the app had it.
 
