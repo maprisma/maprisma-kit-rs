@@ -30,6 +30,11 @@ voice = ["dep:serde_json", "dep:tokio"]
 update = ["dep:serde_json", "dep:sha2", "dep:libc"]
 # libcosmic header badge, dropdown menu, settings section, and progress banner for `update`.
 update-ui = ["update", "dep:libcosmic"]
+# The six App Skins (Native, Synthwave, Cozy, Terminal, Disco, Zen): colours, themes, card/pill
+# styles and swatches (not in default).
+skin = ["corners"]
+# `skin::apply_popup` for COSMIC panel applet popups (libcosmic's `applet` feature).
+skin-applet = ["skin", "libcosmic/applet"]
 
 [dependencies]
 libc = { version = "0.2", optional = true }
