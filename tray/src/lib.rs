@@ -126,6 +126,8 @@ pub struct Look {
     pub attention_icon_pixmap: Pixmaps,
     /// The tooltip's icon name (empty: the icon's).
     pub tooltip_icon: String,
+    /// The tooltip's icon pixels (for an icon the app draws itself).
+    pub tooltip_pixmap: Pixmaps,
     pub tooltip_title: String,
     pub tooltip_body: String,
     /// Extra folder the host searches for the icon names (an AppImage's or tarball's bundled
@@ -415,7 +417,7 @@ impl Item {
         let s = self.state.lock().await;
         let look = &s.look;
         let icon = if look.tooltip_icon.is_empty() { look.icon_name.clone() } else { look.tooltip_icon.clone() };
-        (icon, vec![], look.tooltip_title.clone(), look.tooltip_body.clone())
+        (icon, look.tooltip_pixmap.clone(), look.tooltip_title.clone(), look.tooltip_body.clone())
     }
     #[zbus(property)]
     fn item_is_menu(&self) -> bool {
@@ -469,6 +471,7 @@ fn changes(before: &Look, after: &Look) -> Changes {
         tooltip: before.tooltip_title != after.tooltip_title
             || before.tooltip_body != after.tooltip_body
             || before.tooltip_icon != after.tooltip_icon
+            || before.tooltip_pixmap != after.tooltip_pixmap
             || (before.tooltip_icon.is_empty() && before.icon_name != after.icon_name),
         menu: before.menu != after.menu,
     }
@@ -649,6 +652,9 @@ mod tests {
         let mut b = a.clone();
         b.icon_pixmap = vec![(1, 1, vec![255, 0, 0, 0])];
         assert_eq!(changes(&a, &b), Changes { icon: true, ..Default::default() });
+        let mut b = a.clone();
+        b.tooltip_pixmap = vec![(1, 1, vec![255, 0, 0, 0])];
+        assert_eq!(changes(&a, &b), Changes { tooltip: true, ..Default::default() });
         let mut b = a.clone();
         b.status = Status::NeedsAttention;
         assert_eq!(changes(&a, &b), Changes { status: true, ..Default::default() });
