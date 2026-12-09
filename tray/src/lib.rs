@@ -362,8 +362,7 @@ impl Menu {
         errors
     }
     /// Tells the app (it may read fresh state and update the menu) and asks the host to fetch
-    /// this (sub)menu again (`true`): `LayoutUpdated` only names the root, and hosts (Plasma)
-    /// would keep showing a submenu they fetched before.
+    /// this (sub)menu again (`true`), so it never shows one it fetched before a change.
     async fn about_to_show(&self, id: i32) -> bool {
         if self.state.lock().await.look.menu.find(id).is_none() {
             return false;
@@ -767,6 +766,11 @@ mod tests {
         assert_eq!(changes(&p, &q), Changes { icon: true, ..Default::default() });
     }
 
+    /// The next event, failing the test (not hanging it) when none comes.
+    async fn recv(events: &mut mpsc::UnboundedReceiver<Event>) -> Option<Event> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()).await.expect("no event came")
+    }
+
     /// The whole round trip on a private bus: properties, a click, a menu entry, an update
     /// with its signal, and one tray per bus name.
     #[tokio::test(flavor = "current_thread")]
@@ -811,11 +815,11 @@ mod tests {
         let tip: (String, Pixmaps, String, String) = item.get_property("ToolTip").await.unwrap();
         assert_eq!((tip.0.as_str(), tip.2.as_str(), tip.3.as_str()), ("icon", "Test", "idle"));
         item.call::<_, _, ()>("Activate", &(3i32, 4i32)).await.unwrap();
-        assert_eq!(events.recv().await, Some(Event::Activate { x: 3, y: 4 }));
+        assert_eq!(recv(&mut events).await, Some(Event::Activate { x: 3, y: 4 }));
         let menu_proxy = zbus::Proxy::new(&host, "test.Tray", MENU_PATH, "com.canonical.dbusmenu").await.unwrap();
         let data = OwnedValue::try_from(Variant::from(0i32)).unwrap();
         menu_proxy.call::<_, _, ()>("Event", &(1i32, "clicked", &data, 0u32)).await.unwrap();
-        assert_eq!(events.recv().await, Some(Event::Menu(1)));
+        assert_eq!(recv(&mut events).await, Some(Event::Menu(1)));
         // A disabled entry and a separator send nothing; an unknown id is an error in a group.
         menu_proxy.call::<_, _, ()>("Event", &(6i32, "clicked", &data, 0u32)).await.unwrap();
         menu_proxy.call::<_, _, ()>("Event", &(2i32, "clicked", &data, 0u32)).await.unwrap();
@@ -831,14 +835,14 @@ mod tests {
         // The host fetches the (sub)menu again, so a changed submenu never shows stale.
         let refetch: bool = menu_proxy.call("AboutToShow", &(3i32,)).await.unwrap();
         assert!(refetch);
-        assert_eq!(events.recv().await, Some(Event::MenuOpened(3)));
+        assert_eq!(recv(&mut events).await, Some(Event::MenuOpened(3)));
         menu_proxy.call::<_, _, ()>("Event", &(3i32, "closed", &data, 0u32)).await.unwrap();
-        assert_eq!(events.recv().await, Some(Event::MenuClosed(3)));
+        assert_eq!(recv(&mut events).await, Some(Event::MenuClosed(3)));
         let group: (Vec<i32>, Vec<i32>) = menu_proxy.call("AboutToShowGroup", &(vec![99i32, 3],)).await.unwrap();
         assert_eq!(group, (vec![3], vec![99]));
-        assert_eq!(events.recv().await, Some(Event::MenuOpened(3)));
+        assert_eq!(recv(&mut events).await, Some(Event::MenuOpened(3)));
         menu_proxy.call::<_, _, ()>("Event", &(3i32, "closed", &data, 0u32)).await.unwrap();
-        assert_eq!(events.recv().await, Some(Event::MenuClosed(3)));
+        assert_eq!(recv(&mut events).await, Some(Event::MenuClosed(3)));
         // Unknown ids: no refetch, no event.
         let refetch: bool = menu_proxy.call("AboutToShow", &(99i32,)).await.unwrap();
         assert!(!refetch);
@@ -848,12 +852,12 @@ mod tests {
         // Plasma: AboutToShow(0) and an "opened" event for one opening: heard once.
         let _: bool = menu_proxy.call("AboutToShow", &(0i32,)).await.unwrap();
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "opened", &data, 0u32)).await.unwrap();
-        assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
+        assert_eq!(recv(&mut events).await, Some(Event::MenuOpened(0)));
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "closed", &data, 0u32)).await.unwrap();
-        assert_eq!(events.recv().await, Some(Event::MenuClosed(0)));
+        assert_eq!(recv(&mut events).await, Some(Event::MenuClosed(0)));
         // Closed and opened again: a new opening.
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "opened", &data, 0u32)).await.unwrap();
-        assert_eq!(events.recv().await, Some(Event::MenuOpened(0)));
+        assert_eq!(recv(&mut events).await, Some(Event::MenuOpened(0)));
         assert!(events.try_recv().is_err(), "an unknown id sent an event");
         // An update sends NewToolTip and the new text is served.
         let rule = zbus::MatchRule::builder()

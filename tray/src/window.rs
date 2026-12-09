@@ -45,6 +45,10 @@ impl Launch {
     fn settled(&mut self) {
         self.running = None;
     }
+    /// Start `count`'s window showed up on the bus: that start is over (not a newer one).
+    fn claimed(&mut self, count: u64) {
+        self.ended(count);
+    }
 }
 
 /// How long a window this tray just started gets to claim its name: clicks meanwhile wait for
@@ -114,7 +118,7 @@ impl AppWindow {
     pub async fn toggle(&self, connection: &Connection) {
         match self.owner(connection).await {
             Some(owner) => self.close_owner(connection, owner.as_str()).await,
-            None => self.start(),
+            None => self.start(connection),
         }
     }
 
@@ -122,7 +126,7 @@ impl AppWindow {
     pub async fn open(&self, connection: &Connection) {
         match self.owner(connection).await {
             Some(owner) => maprisma_present(connection, owner.as_str()).await,
-            None => self.start(),
+            None => self.start(connection),
         }
     }
 
@@ -151,7 +155,7 @@ impl AppWindow {
 
     /// Starts the window's program and reaps it (on tokio, no extra thread). Not again while
     /// the one started last still runs and is younger than [`START_LIMIT`] (a slow start).
-    fn start(&self) {
+    fn start(&self, connection: &Connection) {
         let mut launch = self.lock();
         if launch.running.is_some_and(|(_, at)| at.elapsed() < START_LIMIT) {
             return;
@@ -166,11 +170,34 @@ impl AppWindow {
         let count = launch.begin();
         drop(launch);
         let shared = self.launch.clone();
+        let (connection, bus) = (connection.clone(), self.bus.clone());
         tokio::spawn(async move {
-            let _ = child.wait().await;
+            // The start is over when the window claims its name (however it is closed later)
+            // or when its program ends.
+            tokio::select! {
+                _ = child.wait() => {}
+                true = claimed(&connection, &bus) => {
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).claimed(count);
+                    let _ = child.wait().await;
+                }
+            }
             shared.lock().unwrap_or_else(|e| e.into_inner()).ended(count);
         });
     }
+}
+
+/// Waits (up to [`START_LIMIT`]) until `bus` has an owner; `false` when it never got one.
+async fn claimed(connection: &Connection, bus: &str) -> bool {
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(connection).await else { return false };
+    let Ok(name) = zbus::names::BusName::try_from(bus) else { return false };
+    let begun = Instant::now();
+    while begun.elapsed() < START_LIMIT {
+        if dbus.get_name_owner(name.clone()).await.is_ok() {
+            return true;
+        }
+        tokio::time::sleep(CLAIM_STEP * 2).await;
+    }
+    false
 }
 
 /// Raising a window: the kit's `present` (Hyprland focus, KWin script) when built with it.
@@ -290,7 +317,7 @@ mod tests {
         let Some((_bus, address)) = crate::test_bus::private_bus() else { return };
         let tray = connect(&address).await;
         let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("sleep"), &["4"]);
-        window.start();
+        window.start(&tray);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let begun = Instant::now();
         assert!(!window.is_open(&tray).await);
@@ -308,10 +335,11 @@ mod tests {
         let marker = marker("again");
         let script = format!("echo x >> '{}'; sleep 3", marker.display());
         let window = AppWindow::new("test.App.Window", "/Window", "test.Window", PathBuf::from("sh"), &["-c", &script]);
-        window.start();
+        window.start(&tray);
         let closed = Arc::new(AtomicBool::new(false));
         let app = serve(&address, Window { closed: closed.clone() }).await;
-        assert!(window.is_open(&tray).await);
+        // The tray doesn't ask meanwhile (the window is closed with its own close button).
+        tokio::time::sleep(Duration::from_millis(400)).await;
         drop(app); // the window went away; its program (sleep) still runs
         tokio::time::sleep(Duration::from_millis(200)).await;
         window.toggle(&tray).await;
