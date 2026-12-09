@@ -8,7 +8,7 @@ description = "Shared desktop look, corner radii, window size/position persisten
 repository = "https://github.com/maprisma/maprisma-kit-rs"
 
 [workspace]
-members = [".", "tray"]
+members = [".", "tray", "applet"]
 
 [features]
 default = ["look", "corners", "window-size", "shot", "shot-ui", "present", "voice", "update", "update-ui"]
@@ -50,3 +50,8 @@ optional = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
+
+# cosmic-panel-config (in maprisma-kit-applet's libcosmic) asks for pop-os' cosmic-config: use the
+# fork's, as the apps do, so one cosmic-config is built (applies to this workspace's own builds).
+[patch."https://github.com/pop-os/libcosmic"]
+cosmic-config = { git = "https://github.com/maprisma/libcosmic", rev = "40d534c5d5a463cc473e0c9f01ad2da068b11bcd" }

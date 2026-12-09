@@ -1,0 +1,35 @@
+[package]
+name = "maprisma-kit-applet"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "The shared COSMIC panel applet skeleton (icon, tooltip, click to toggle, watch loop, language follow, desktop fonts) for the small Maprisma bar applets"
+repository = "https://github.com/maprisma/maprisma-kit-rs"
+
+[features]
+default = ["applet"]
+# The panel applet itself (`bar`, `fonts`): libcosmic, the Maprisma fork. Without it only the
+# std helpers are built (stamp, files, pidfile, programs, toggle, i18n, watch), so a crate shared
+# with an SNI tray can use them without libcosmic.
+applet = ["dep:libcosmic", "dep:maprisma-kit", "dep:tokio"]
+# libcosmic's multi-window feature (the applets that had it keep it).
+multi-window = ["applet", "libcosmic/multi-window"]
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+tokio = { version = "1", features = ["time"], optional = true }
+# Only the std `desktop` module (fonts' desktop detection), no libcosmic from here.
+maprisma-kit = { path = "..", version = "0.4.0", default-features = false, optional = true }
+
+[dependencies.libcosmic]
+# The Maprisma libcosmic fork/rev used across the Maprisma Rust app family.
+git = "https://github.com/maprisma/libcosmic"
+rev = "40d534c5d5a463cc473e0c9f01ad2da068b11bcd"
+default-features = false
+features = ["applet", "applet-token", "dbus-config", "tokio", "wayland", "winit"]
+optional = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }

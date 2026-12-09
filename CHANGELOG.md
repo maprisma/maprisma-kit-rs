@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- New crate `maprisma-kit-applet` 0.5.0 (folder `applet/`): the shared code of the small COSMIC
+  panel applets (AI Monitor, Chords, Mail, Price Watch, Radio, My Apps, Playground, Settings,
+  Launcher). Each app keeps its own binary.
+  - `bar` (feature `applet`, default): `Bar` (ids, `Face` = icon/symbolic/accent/badge, tooltip,
+    click, `TooltipAt`), `Watch` (period, language check, async read; `Still` for a static
+    icon), `run`; libcosmic is the Maprisma fork 40d534c; feature `multi-window`.
+  - `fonts` (feature `applet`): the desktop-fonts helper the applets had as identical copies,
+    on maprisma-kit's `desktop` detection.
+  - Std helpers, also without libcosmic: `stamp`, `files`, `pidfile`, `programs`, `toggle`,
+    `i18n`, `watch`.
+- The workspace patches pop-os' `cosmic-config` to the fork (one cosmic-config in its own builds).
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

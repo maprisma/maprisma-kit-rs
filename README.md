@@ -58,6 +58,46 @@ while let Some(event) = events.recv().await {
 Give each menu id one meaning in every menu state: a click is resolved after the menu may have
 changed.
 
+### COSMIC panel applet (`maprisma-kit-applet`)
+
+The small family applets (one icon, a tooltip, a click that runs `<app> --toggle`, a loop that
+follows the app's files) share `maprisma-kit-applet` (folder `applet/`, same tag). Each app keeps
+its own applet binary, its state rules and its translations.
+
+```toml
+[dependencies]
+maprisma-kit-applet = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.5.0" }
+# a bar crate shared with an SNI tray: default-features = false (std helpers only), and the
+# app's `applet` feature turns on "maprisma-kit-applet/applet"; "multi-window" if the app had it.
+
+# cosmic-panel-config asks for pop-os' cosmic-config: build the fork's only.
+[patch."https://github.com/pop-os/libcosmic"]
+cosmic-config = { git = "https://github.com/maprisma/libcosmic", rev = "40d534c5d5a463cc473e0c9f01ad2da068b11bcd" }
+```
+
+```rust
+use maprisma_kit_applet::bar::{self, Bar, Face, Still};
+
+struct Settings;
+impl Bar for Settings {
+    const APP_ID: &'static str = "io.github.ubruckhaus.CosmicMaprismaManager";
+    const AUTOSIZE_ID: &'static str = "manager-autosize";
+    const KEEP_FONTS: bool = true;
+    type State = ();
+    type Watch = Still<()>;
+    fn face(_: &()) -> Face { Face::symbolic("io.github.ubruckhaus.CosmicMaprismaManager-symbolic") }
+    fn click(_: &()) { /* programs::Command::new(..., &["--toggle"]).spawn() */ }
+}
+
+fn main() -> cosmic::iced::Result { bar::run::<Settings>() }
+```
+
+A changing icon gives a `bar::Watch` (built in the subscription; `PERIOD`, `language_changed`
+via `watch::Language::check`, async `read`); the loop sends a state only when it or the language
+changed. Std helpers (no libcosmic): `stamp`, `files` (`Xdg`, `read_regular_file`,
+`language_in`), `pidfile`, `programs`, `toggle` (the 2 s start-wait click rule), `i18n`
+(`Catalogs` over the app's `include_str!` catalogs), `watch`.
+
 ### COSMIC theme updates (`corners::system_theme_update`)
 
 Apps using `corners` **must** forward `cosmic::Application::system_theme_update` to `corners::system_theme_update`:
