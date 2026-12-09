@@ -4,11 +4,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - unreleased
+
+All three crates (`maprisma-kit`, `maprisma-kit-tray`, `maprisma-kit-applet`) are 0.5.0 and
+move together with tag `v0.5.0`; `maprisma-kit` and `maprisma-kit-tray` have no other changes.
 
 ### Added
 
-- New crate `maprisma-kit-applet` 0.5.0 (folder `applet/`): the shared code of the small COSMIC
+- New crate `maprisma-kit-applet` (folder `applet/`): the shared code of the small COSMIC
   panel applets (AI Monitor, Chords, Mail, Price Watch, Radio, My Apps, Playground, Settings,
   Launcher). Each app keeps its own binary.
   - `bar` (feature `applet`, default): `Bar` (ids, `Face` = icon/symbolic/accent/badge, tooltip,
@@ -18,6 +21,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     on maprisma-kit's `desktop` detection.
   - Std helpers, also without libcosmic: `stamp`, `files`, `pidfile`, `programs`, `toggle`,
     `i18n`, `watch`.
+  - The watch loop (`bar::step`) re-sends a language change whose send failed; `Bar::init`
+    returns the first frame's state; file stamps don't follow links (a link in a file's place is a
+    change); a zombie or dead process doesn't count as a running window; no `~/.local/bin` probe
+    relative to the working folder when HOME is unset; `fonts` reads kdeglobals as `look` does
+    (open once, `fstat`, capped, no links, no FIFO wait).
 - The workspace patches pop-os' `cosmic-config` to the fork (one cosmic-config in its own builds).
 
 ## [0.4.0] - 2026-12-09

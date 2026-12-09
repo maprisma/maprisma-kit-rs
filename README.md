@@ -25,7 +25,7 @@ Shared Rust library crate (`maprisma-kit`) for the Maprisma desktop app family o
 
 ```toml
 [dependencies]
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.4.0" }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.5.0" }
 ```
 
 ```rust
@@ -36,7 +36,7 @@ use maprisma_kit::{AppInfo, corners, desktop, look, present, shot, voice, window
 
 ```toml
 [dependencies]
-maprisma-kit-tray = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.4.0" }
+maprisma-kit-tray = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.5.0" }
 # without the window helper's raising (no libcosmic): default-features = false
 ```
 
