@@ -95,6 +95,7 @@ mod tests {
         assert_eq!(sent.load(Ordering::Relaxed), 2);
         let waited = started.elapsed();
         assert!(waited >= Duration::from_millis(150) && waited < Duration::from_millis(1500), "{waited:?}");
+        assert_eq!(*toggler.opened.lock().unwrap(), None, "that click closed it: the start is forgotten");
         // shown: closes right away and forgets the start
         toggler.click(|| true, || {
             sent.fetch_add(1, Ordering::Relaxed);
@@ -109,5 +110,6 @@ mod tests {
         let waited = started.elapsed();
         assert!(waited >= Duration::from_millis(250) && waited < Duration::from_millis(1000), "{waited:?}");
         assert_eq!(sent.load(Ordering::Relaxed), 4);
+        assert_eq!(*toggler.opened.lock().unwrap(), None, "the wait ended: the start is forgotten");
     }
 }

@@ -33,28 +33,35 @@ impl Language {
     }
 }
 
-/// What a watch loop last delivered to the applet.
+/// What a watch loop last delivered to the applet, and whether a language change still has to
+/// be delivered.
 #[derive(Clone, Debug)]
 pub struct Dedup<S> {
     last: Option<S>,
+    /// A language change was seen but its state not yet delivered (the send failed).
+    pending: bool,
 }
 
 impl<S> Default for Dedup<S> {
     fn default() -> Self {
-        Dedup { last: None }
+        Dedup { last: None, pending: false }
     }
 }
 
 impl<S: PartialEq> Dedup<S> {
-    /// Whether `now` should be sent: the language changed (the texts did), or it differs from
-    /// what was delivered last (the first state always does).
-    pub fn due(&self, language_changed: bool, now: &S) -> bool {
-        language_changed || self.last.as_ref() != Some(now)
+    /// Whether `now` should be sent: the language changed now or earlier without being delivered
+    /// since (the texts did), or `now` differs from what was delivered last (the first state
+    /// always does).
+    pub fn due(&mut self, language_changed: bool, now: &S) -> bool {
+        self.pending |= language_changed;
+        self.pending || self.last.as_ref() != Some(now)
     }
 
-    /// `now` was delivered (call it only when the send succeeded, so a full channel retries).
+    /// `now` was delivered (call it only when the send succeeded, so a full channel retries, a
+    /// language change included).
     pub fn sent(&mut self, now: S) {
         self.last = Some(now);
+        self.pending = false;
     }
 }
 
@@ -96,8 +103,24 @@ mod tests {
         d.sent(1);
         assert!(!d.due(false, &1));
         assert!(d.due(true, &1), "the language changed: the texts did");
+        d.sent(1);
+        assert!(!d.due(false, &1));
         assert!(d.due(false, &2));
         d.sent(2);
         assert!(!d.due(false, &2));
+    }
+
+    #[test]
+    fn a_language_change_whose_send_failed_is_retried() {
+        let mut d = Dedup::default();
+        assert!(d.due(false, &1));
+        d.sent(1);
+        // the language changes, the state doesn't; the channel is full: no sent()
+        assert!(d.due(true, &1));
+        // next tick: the settings file is unchanged now, the state too: still due
+        assert!(d.due(false, &1), "the language change was never delivered");
+        assert!(d.due(false, &1));
+        d.sent(1);
+        assert!(!d.due(false, &1), "delivered: done");
     }
 }

@@ -39,12 +39,25 @@ pub fn start_time(stat: &str) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
+/// Field 3 (`state`) of a stat line: `R`, `S`, `D`, `Z` (zombie), `X` (dead), … counted after the
+/// last ')' as [`start_time`] does.
+pub fn state(stat: &str) -> Option<char> {
+    stat[stat.rfind(')')? + 1..].split_whitespace().next()?.chars().next()
+}
+
+/// A stat line of a process that still runs (not a zombie or dead one waiting to be reaped) with
+/// start time `start`.
+pub fn runs_since(stat: &str, start: u64) -> bool {
+    !matches!(state(stat), Some('Z' | 'X' | 'x') | None) && start_time(stat) == Some(start)
+}
+
 /// The process runs under `proc` (normally /proc) with that start time and the program name
-/// `comm` (as `/proc/<pid>/comm` has it: at most 15 bytes).
+/// `comm` (as `/proc/<pid>/comm` has it: at most 15 bytes); a zombie or dead process (a crashed
+/// window its parent hasn't reaped) does not count.
 pub fn alive(proc: &Path, p: Process, comm: &str) -> bool {
     let dir = proc.join(p.pid.to_string());
     let named = std::fs::read_to_string(dir.join("comm")).map(|c| c.trim_end() == comm).unwrap_or(false);
-    named && std::fs::read_to_string(dir.join("stat")).ok().as_deref().and_then(start_time) == Some(p.start)
+    named && std::fs::read_to_string(dir.join("stat")).is_ok_and(|stat| runs_since(&stat, p.start))
 }
 
 /// A pid file read once now: whether it names a running `comm` window.
@@ -104,6 +117,23 @@ mod tests {
     }
 
     #[test]
+    fn states() {
+        let line = |state: &str| format!("42 (a) b)) {state} 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123456 9");
+        assert_eq!(state(&line("S")), Some('S'));
+        assert_eq!(state(&line("Z")), Some('Z'));
+        assert_eq!(state("garbage"), None);
+        assert!(runs_since(&line("S"), 123456));
+        assert!(runs_since(&line("R"), 123456));
+        assert!(runs_since(&line("D"), 123456));
+        assert!(!runs_since(&line("S"), 123457), "another start time: a reused pid");
+        assert!(!runs_since(&line("Z"), 123456), "a zombie");
+        assert!(!runs_since(&line("X"), 123456), "dead");
+        assert!(!runs_since("42 (a)", 123456));
+        let own = std::fs::read_to_string("/proc/self/stat").unwrap();
+        assert!(runs_since(&own, start_time(&own).unwrap()));
+    }
+
+    #[test]
     fn reading_the_file() {
         let root = temp("read");
         let proc = root.join("proc");
@@ -121,7 +151,10 @@ mod tests {
         assert!(shown(&file, &proc, comm));
         std::fs::write(proc.join("4242/stat"), stat(9999)).unwrap();
         assert!(!shown(&file, &proc, comm), "the pid was reused by a later window");
+        std::fs::write(proc.join("4242/stat"), stat(5000).replace(") S ", ") Z ")).unwrap();
+        assert!(!shown(&file, &proc, comm), "the window crashed, its parent hasn't reaped it");
         std::fs::write(proc.join("4242/stat"), stat(5000)).unwrap();
+        assert!(shown(&file, &proc, comm));
         std::fs::write(&file, "x".repeat(100)).unwrap();
         assert!(!shown(&file, &proc, comm), "too large");
         std::fs::remove_file(&file).unwrap();

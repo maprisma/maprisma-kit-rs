@@ -21,7 +21,7 @@ libc = "0.2"
 serde_json = "1"
 tokio = { version = "1", features = ["time"], optional = true }
 # Only the std `desktop` module (fonts' desktop detection), no libcosmic from here.
-maprisma-kit = { path = "..", version = "0.4.0", default-features = false, optional = true }
+maprisma-kit = { path = "..", version = "0.5.0", default-features = false, optional = true }
 
 [dependencies.libcosmic]
 # The Maprisma libcosmic fork/rev used across the Maprisma Rust app family.
@@ -32,4 +32,5 @@ features = ["applet", "applet-token", "dbus-config", "tokio", "wayland", "winit"
 optional = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+# the watch loop test (bar::step) runs on a current-thread runtime
+tokio = { version = "1", features = ["rt"] }

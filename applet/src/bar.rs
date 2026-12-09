@@ -111,9 +111,12 @@ pub trait Bar: 'static {
     /// The loop that reads it ([`Still`] for an icon that never changes).
     type Watch: Watch<State = Self::State>;
 
-    /// Runs once when the applet starts, before its first view (Mail starts itself in the
-    /// background here).
-    fn init() {}
+    /// Runs once when the applet starts, before its first view, and gives the state the first
+    /// frame shows (the default: [`Default`]; My Apps reads its status here so its first frame is
+    /// right; Mail starts itself in the background here). The watch loop's first state follows.
+    fn init() -> Self::State {
+        Self::State::default()
+    }
 
     /// The icon for `state`.
     fn face(state: &Self::State) -> Face;
@@ -192,17 +195,23 @@ pub enum Message<S> {
     State(S),
 }
 
+/// One look of the watch loop: the language check, then the state, sent (by `send`, true when
+/// delivered) only when it or the language changed since the last delivery; a failed send is
+/// tried again at the next look.
+pub async fn step<W: Watch>(watch: &mut W, dedup: &mut Dedup<W::State>, send: impl FnOnce(W::State) -> bool) {
+    let language_changed = watch.language_changed();
+    let now = watch.read().await;
+    if dedup.due(language_changed, &now) && send(now.clone()) {
+        dedup.sent(now);
+    }
+}
+
 fn watch_stream<B: Bar>() -> impl cosmic::iced::futures::Stream<Item = Message<B::State>> {
     cosmic::iced::stream::channel(8, |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message<B::State>>| async move {
         let Some(mut watch) = B::Watch::start() else { return };
         let mut dedup = Dedup::default();
         loop {
-            let language_changed = watch.language_changed();
-            let now = watch.read().await;
-            // sent on only when it changed (or the language did); a full channel retries
-            if dedup.due(language_changed, &now) && output.try_send(Message::State(now.clone())).is_ok() {
-                dedup.sent(now);
-            }
+            step(&mut watch, &mut dedup, |now| output.try_send(Message::State(now)).is_ok()).await;
             tokio::time::sleep(<B::Watch as Watch>::PERIOD).await;
         }
     })
@@ -223,8 +232,8 @@ impl<B: Bar> cosmic::Application for Applet<B> {
     }
 
     fn init(core: Core, _flags: ()) -> (Self, Task<Self::Message>) {
-        B::init();
-        (Self { core, state: B::State::default(), autosize: Id::new(B::AUTOSIZE_ID) }, Task::none())
+        let state = B::init();
+        (Self { core, state, autosize: Id::new(B::AUTOSIZE_ID) }, Task::none())
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -280,5 +289,114 @@ impl<B: Bar> cosmic::Application for Applet<B> {
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
         Some(cosmic::applet::style())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn tooltip_opens_away_from_the_panel() {
+        assert_eq!(tooltip_position(PanelAnchor::Top), tooltip::Position::Bottom);
+        assert_eq!(tooltip_position(PanelAnchor::Bottom), tooltip::Position::Top);
+        assert_eq!(tooltip_position(PanelAnchor::Left), tooltip::Position::Right);
+        assert_eq!(tooltip_position(PanelAnchor::Right), tooltip::Position::Left);
+        assert_eq!(TooltipAt::default(), TooltipAt::PanelSide);
+    }
+
+    #[test]
+    fn padding_along_the_panel() {
+        assert_eq!(padding(PanelAnchor::Top, 4), [0, 4]);
+        assert_eq!(padding(PanelAnchor::Bottom, 4), [0, 4]);
+        assert_eq!(padding(PanelAnchor::Left, 4), [4, 0]);
+        assert_eq!(padding(PanelAnchor::Right, 4), [4, 0]);
+    }
+
+    #[test]
+    fn faces() {
+        let f = Face::symbolic("a-symbolic");
+        assert_eq!(f, Face { icon: "a-symbolic", symbolic: true, accent: false, badge: None });
+        assert_eq!(Face::plain("a"), Face { icon: "a", symbolic: false, accent: false, badge: None });
+        assert!(f.clone().accent(true).accent);
+        assert!(!f.clone().accent(true).accent(false).accent);
+        assert_eq!(f.clone().badge(Some("3".into())).badge.as_deref(), Some("3"));
+        assert_eq!(f.clone().badge(Some(String::new())).badge, None, "an empty badge is none");
+        assert_eq!(f.clone().badge(None).badge, None);
+        let plain = Face::plain("a").accent(true).badge(Some("!".into()));
+        assert!(!plain.symbolic && plain.accent && plain.badge.as_deref() == Some("!"));
+    }
+
+    #[test]
+    fn still_has_no_loop() {
+        const { assert!(!<Still<u8> as Watch>::ACTIVE) };
+        assert!(Still::<u8>::start().is_none());
+    }
+
+    struct Bare;
+    impl Bar for Bare {
+        const APP_ID: &'static str = "test.Bare";
+        const AUTOSIZE_ID: &'static str = "bare";
+        type State = u8;
+        type Watch = Still<u8>;
+        fn face(_: &u8) -> Face {
+            Face::symbolic("x")
+        }
+        fn click(_: &u8) {}
+    }
+
+    #[test]
+    fn defaults() {
+        assert_eq!(Bare::init(), 0, "the first frame shows the default state");
+        assert_eq!(Bare::tooltip(&1), None);
+        const { assert!(!Bare::KEEP_FONTS) };
+        assert_eq!(Bare::TOOLTIP_AT, TooltipAt::PanelSide);
+    }
+
+    /// A loop that plays a script: per look, (language changed, state).
+    struct Script(VecDeque<(bool, u8)>, Option<u8>);
+
+    impl Watch for Script {
+        type State = u8;
+        const PERIOD: Duration = Duration::from_millis(1);
+        fn start() -> Option<Self> {
+            None
+        }
+        fn language_changed(&mut self) -> bool {
+            let (language, state) = self.0.pop_front().expect("a look too many");
+            self.1 = Some(state);
+            language
+        }
+        fn read(&mut self) -> impl Future<Output = u8> + Send {
+            let state = self.1.take().expect("language_changed comes first");
+            async move { state }
+        }
+    }
+
+    #[test]
+    fn the_loop_sends_changes_and_retries_language_changes() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        // (language changed, state, the send succeeds) → was it sent
+        let looks = [
+            (false, 1, true, true),   // the first state
+            (false, 1, true, false),  // unchanged
+            (false, 2, false, true),  // changed, the channel is full
+            (false, 2, true, true),   // tried again
+            (true, 2, false, true),   // the language changed, the channel is full
+            (false, 2, true, true),   // tried again although nothing changed now
+            (false, 2, true, false),  // delivered: quiet
+            (true, 2, true, true),    // the language changed: sent for the new texts
+        ];
+        let mut watch = Script(looks.iter().map(|l| (l.0, l.1)).collect(), None);
+        let mut dedup = Dedup::default();
+        for (i, (_, state, ok, expect)) in looks.into_iter().enumerate() {
+            let mut tried = None;
+            rt.block_on(step(&mut watch, &mut dedup, |now| {
+                tried = Some(now);
+                ok
+            }));
+            assert_eq!(tried, expect.then_some(state), "look {i}");
+        }
     }
 }

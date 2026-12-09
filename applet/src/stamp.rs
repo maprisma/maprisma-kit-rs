@@ -3,14 +3,16 @@
 use std::path::Path;
 use std::time::SystemTime;
 
-/// What tells a file's versions apart: its modification time, size and inode (a file written
-/// anew and renamed into place gets a new inode). None: no such file.
-pub type Stamp = Option<(SystemTime, u64, u64)>;
+/// What tells a file's versions apart: its type, modification time, size and inode (a file
+/// written anew and renamed into place gets a new inode). The path itself is looked at, not
+/// followed: a link put in a file's place (or a file in a link's) is a change, as the readers
+/// never follow links. None: no such file.
+pub type Stamp = Option<(std::fs::FileType, SystemTime, u64, u64)>;
 
 pub fn stamp(path: &Path) -> Stamp {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.file_type(), meta.modified().ok()?, meta.len(), meta.ino()))
 }
 
 /// Remembers a file's last stamp.
@@ -74,6 +76,27 @@ mod tests {
         assert!(w.changed(&file), "replaced by a rename");
         std::fs::remove_file(&file).unwrap();
         assert!(w.changed(&file), "gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_a_files_place_is_a_change() {
+        let dir = std::env::temp_dir().join(format!("kit-applet-stamp-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("window.pid");
+        let real = dir.join("real.pid");
+        std::fs::write(&file, "1 2\n").unwrap();
+        let mut w = Watch::default();
+        assert!(w.changed(&file));
+        // the same file (same inode, time and size) moved away, a link to it in its place
+        std::fs::rename(&file, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        assert!(w.changed(&file), "a link is not the file it points to");
+        assert!(!w.changed(&file));
+        // and back: the file moved onto the link
+        std::fs::rename(&real, &file).unwrap();
+        assert!(w.changed(&file), "the regular file again");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

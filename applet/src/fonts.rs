@@ -24,12 +24,28 @@ pub use maprisma_kit::desktop::{
     Desktop, SessionHints, desktop, desktop_from, desktop_in, hyprland_socket_in, session_desktop,
 };
 
+/// Reads a small regular file safely, as look.rs's `read_small`: opens with `O_NOFOLLOW |
+/// O_NONBLOCK | O_CLOEXEC`, checks `fstat` on the opened descriptor, and reads at most `max` bytes
+/// (non-UTF-8 bytes replaced).
 fn read_small(path: &Path, max: u64) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max {
         return None;
     }
-    std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    // Sized from `fstat` (the file may still grow by a little; `take` bounds it).
+    let mut buf = Vec::with_capacity(meta.len().saturating_add(1) as usize);
+    file.take(max.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn home() -> PathBuf {
@@ -230,6 +246,28 @@ fn with_state<T>(f: impl FnOnce(&State) -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_small_is_bounded_nofollow_and_nonblocking() {
+        let dir = std::env::temp_dir().join(format!("kit-applet-fonts-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.txt");
+        std::fs::write(&ok, "hello").unwrap();
+        assert_eq!(read_small(&ok, 5).as_deref(), Some("hello"));
+        assert_eq!(read_small(&ok, 4), None, "over the size limit");
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&ok, &link).unwrap();
+        assert_eq!(read_small(&link, 64), None, "links are not followed");
+        let fifo = dir.join("fifo");
+        let name = std::ffi::CString::new(fifo.clone().into_os_string().into_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_small(&fifo, 64), None, "a FIFO neither blocks nor counts");
+        assert_eq!(read_small(&dir, 64), None, "a folder");
+        std::fs::write(&ok, [b'a', 0xff]).unwrap();
+        assert_eq!(read_small(&ok, 64).as_deref(), Some("a\u{fffd}"), "lossy, as look.rs");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn pango_sizes_dropped() {

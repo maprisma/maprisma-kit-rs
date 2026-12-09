@@ -3,22 +3,29 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+/// `home/.local/bin/<name>` when `home` is an absolute folder path and that is a file; never a
+/// path relative to the working folder (an unset or empty HOME).
+fn local_bin(home: &Path, name: &str) -> Option<PathBuf> {
+    let local = home.join(".local/bin").join(name);
+    (home.is_absolute() && local.is_file()).then_some(local)
+}
+
 /// The app's program `name`: the one next to the bar's own program (`exe`, a tarball or AppImage
-/// install), else `~/.local/bin/<name>` (the link a local install makes), else `name` on PATH.
+/// install), else `~/.local/bin/<name>` (the link a local install makes; only for an absolute
+/// `home`), else `name` on PATH.
 pub fn find(name: &str, exe: Option<&Path>, home: &Path) -> PathBuf {
     if let Some(sibling) = exe.and_then(Path::parent).map(|dir| dir.join(name))
         && sibling.is_file()
     {
         return sibling;
     }
-    let local = home.join(".local/bin").join(name);
-    if local.is_file() { local } else { PathBuf::from(name) }
+    local_bin(home, name).unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// The app's program for an applet without a sibling (Settings, Playground, Launcher): the path in
 /// the environment variable `env_var` when it is set (any value, as given), else the first of
-/// `names` that exists in `~/.local/bin` (an older name of the app may follow the current one),
-/// else the first name on PATH.
+/// `names` that is a file in `~/.local/bin` (an older name of the app may follow the current one;
+/// only for an absolute `home`), else the first name on PATH.
 ///
 /// `env` is the lookup (`|k| std::env::var_os(k)`); `names` must not be empty.
 pub fn find_local(
@@ -30,13 +37,10 @@ pub fn find_local(
     if let Some(path) = env(env_var) {
         return PathBuf::from(path);
     }
-    let bin = home.join(".local/bin");
-    for name in names {
-        if bin.join(name).exists() {
-            return bin.join(name);
-        }
-    }
-    PathBuf::from(names.first().copied().unwrap_or_default())
+    names
+        .iter()
+        .find_map(|name| local_bin(home, name))
+        .unwrap_or_else(|| PathBuf::from(names.first().copied().unwrap_or_default()))
 }
 
 /// `HOME` of this process (empty when unset, as the applets always had it).
@@ -135,6 +139,33 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// `abs` as a path relative to the working folder (`../../…/abs`).
+    fn relative_to_cwd(abs: &Path) -> PathBuf {
+        let depth = std::env::current_dir().unwrap().components().count() - 1;
+        let mut rel: PathBuf = std::iter::repeat_n("..", depth).collect();
+        rel.push(abs.strip_prefix("/").unwrap());
+        assert!(rel.is_relative());
+        rel
+    }
+
+    #[test]
+    fn no_relative_home_and_only_files() {
+        let root = temp("relative");
+        std::fs::create_dir_all(root.join(".local/bin/maprisma-settings")).unwrap();
+        std::fs::write(root.join(".local/bin/maprisma-manager"), "").unwrap();
+        let no_env = |_: &str| None;
+        let names = ["maprisma-settings", "maprisma-manager"];
+        assert_eq!(find_local("X", &names[..1], &root, no_env), PathBuf::from("maprisma-settings"), "a folder is not a program");
+        assert_eq!(find_local("X", &names, &root, no_env), root.join(".local/bin/maprisma-manager"));
+        // the same folder named relative to the working folder (HOME unset, empty or relative)
+        let rel = relative_to_cwd(&root);
+        assert!(rel.join(".local/bin/maprisma-manager").is_file(), "the relative path does lead there");
+        assert_eq!(find_local("X", &names, &rel, no_env), PathBuf::from("maprisma-settings"));
+        assert_eq!(find("maprisma-manager", None, &rel), PathBuf::from("maprisma-manager"));
+        assert_eq!(find_local("X", &names, Path::new(""), no_env), PathBuf::from("maprisma-settings"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn commands() {
         let c = Command::new("w", &["--toggle"]);
@@ -142,5 +173,41 @@ mod tests {
         assert!(c.clone().quiet().quiet);
         assert!(Command::new("/nonexistent/kit-applet-test", &[]).spawn().is_err());
         Command::new("true", &[]).quiet().spawn().unwrap();
+    }
+
+    /// Runs `c` (a shell writing its args and where its stdout/stderr go into `out`) and reads it.
+    fn run_and_read(c: &Command, out: &Path) -> String {
+        c.spawn().unwrap();
+        for _ in 0..250 {
+            if let Ok(text) = std::fs::read_to_string(out)
+                && text.ends_with("end\n")
+            {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the child did not write {}", out.display());
+    }
+
+    #[test]
+    fn args_and_output() {
+        let root = temp("spawn");
+        // $$ is the shell: where its own stdout and stderr go
+        let script = r#"out=$1; shift; { printf '%s|' "$@" >&3; echo >&3; readlink /proc/$$/fd/1 >&3; readlink /proc/$$/fd/2 >&3; echo end >&3; } 3>"$out.tmp" && mv "$out.tmp" "$out""#;
+        let out = root.join("loud");
+        let loud = Command::new("sh", &["-c", script, "sh", out.to_str().unwrap(), "--toggle", "a b"]);
+        let text = run_and_read(&loud, &out);
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("--toggle|a b|"), "every argument, as given");
+        let own = |fd: u8| std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap().to_string_lossy().into_owned();
+        assert_eq!(lines.next(), Some(own(1).as_str()), "stdout is the bar's");
+        assert_eq!(lines.next(), Some(own(2).as_str()), "stderr is the bar's");
+        let out = root.join("quiet");
+        let quiet = Command::new("sh", &["-c", script, "sh", out.to_str().unwrap()]).quiet();
+        let text = run_and_read(&quiet, &out);
+        let mut lines = text.lines().skip(1);
+        assert_eq!(lines.next(), Some("/dev/null"), "quiet: stdout nowhere");
+        assert_eq!(lines.next(), Some("/dev/null"), "quiet: stderr nowhere");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
