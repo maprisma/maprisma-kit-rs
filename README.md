@@ -172,6 +172,28 @@ This command should produce no output.
 
 > **Note:** `Cargo.lock` is committed in this repository solely so standalone `cargo test` / `cargo clippy` runs stay reproducible against `maprisma/libcosmic@40d534c` (whose unpinned transitive dependency `pop-os/dbus-settings-bindings` renamed `cosmic-settings-daemon` after `85502fb`). Cargo ignores `Cargo.lock` when `maprisma-kit` is consumed as a dependency.
 
+## Maintainer tools (`tools/`)
+
+Every command is a dry run until `--write` (or `--yes`) is given; nothing is ever pushed.
+
+- `tools/bump-kit.py release X.Y.Z` — all three crate versions, the internal path-dependency
+  version pins, this `Cargo.lock`, the README examples and a CHANGELOG stub (refuses a downgrade).
+- `tools/bump-kit.py tag X.Y.Z [-m summary]` — annotated tag `vX.Y.Z` on HEAD after checking a clean
+  tree, matching versions/pins/lock and a filled-in CHANGELOG section.
+- `tools/bump-kit.py consumers X.Y.Z <repo>...` — every `maprisma-kit*` git dependency
+  `tag = "vA.B.C"` in the repos' `Cargo.toml` files (not in `target/`, `dist/`, `vendor/`) moves to
+  `vX.Y.Z`, comments and layout kept; then `cargo update --workspace` refreshes only the kit
+  packages in `Cargo.lock`, offline unless `--online`. Path dependencies on the kit are refused
+  (use a dev override); while one is active the lock is left alone. `cargo update -p maprisma-kit`
+  is not used: it re-resolves libcosmic's unpinned `dbus-settings-bindings` (see the note above).
+- `tools/appimage.py` — the shared AppImage core (pinned appimagetool + runtime check, AppDir top
+  files, AppRun, appimagetool, `.sha256`): `from-tarball` for apps with a release tarball, `build`
+  for a prepared `usr/` tree, `check-tools`. Apps do not use it yet.
+- `tools/prune-build.sh [--yes]` — optional: shows the size of the shared debug build cache
+  (`/mnt/Data/Build/cargo/debug`) and removes it only with `--yes` while no cargo/rustc runs.
+
+Tests: `python3 -m unittest discover -s tools -p 'test_*.py'` (needs `cargo` and `git`).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
