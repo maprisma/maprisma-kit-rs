@@ -275,8 +275,14 @@ impl Menu {
         *last = Some((id, std::time::Instant::now()));
         let _ = self.tx.send(Event::MenuOpened(id));
     }
+    /// Closing the menu (0) or the entry last opened ends that opening; closing another
+    /// submenu leaves it.
     fn closed(&self, id: i32) {
-        *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut last = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if id == 0 || last.is_some_and(|(seen, _)| seen == id) {
+            *last = None;
+        }
+        drop(last);
         let _ = self.tx.send(Event::MenuClosed(id));
     }
 }
@@ -855,6 +861,14 @@ mod tests {
         assert_eq!(recv(&mut events).await, Some(Event::MenuOpened(0)));
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "closed", &data, 0u32)).await.unwrap();
         assert_eq!(recv(&mut events).await, Some(Event::MenuClosed(0)));
+        // Another submenu closing doesn't end this opening: "opened" for it is still the same one.
+        let _: bool = menu_proxy.call("AboutToShow", &(3i32,)).await.unwrap();
+        assert_eq!(recv(&mut events).await, Some(Event::MenuOpened(3)));
+        menu_proxy.call::<_, _, ()>("Event", &(6i32, "closed", &data, 0u32)).await.unwrap();
+        assert_eq!(recv(&mut events).await, Some(Event::MenuClosed(6)));
+        menu_proxy.call::<_, _, ()>("Event", &(3i32, "opened", &data, 0u32)).await.unwrap();
+        menu_proxy.call::<_, _, ()>("Event", &(0i32, "closed", &data, 0u32)).await.unwrap();
+        assert_eq!(recv(&mut events).await, Some(Event::MenuClosed(0)), "a second MenuOpened(3) came");
         // Closed and opened again: a new opening.
         menu_proxy.call::<_, _, ()>("Event", &(0i32, "opened", &data, 0u32)).await.unwrap();
         assert_eq!(recv(&mut events).await, Some(Event::MenuOpened(0)));

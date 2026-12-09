@@ -34,7 +34,7 @@ impl NameWatch {
             .await
             .ok();
         let mut watch = Self { dbus, name, changes, last: None };
-        watch.last = watch.query().await;
+        watch.owner().await; // also drops changes queued before its answer
         Ok(watch)
     }
 
