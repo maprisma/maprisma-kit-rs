@@ -338,6 +338,32 @@ pub fn swatch<'a, M: 'a>(color: Color, size: f32, shape: SwatchShape) -> Element
 mod tests {
     use super::*;
 
+    /// Holds the look/corners test lock with fresh global state, and resets it again on drop.
+    struct Isolated(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Isolated {
+        fn new() -> Self {
+            let guard = crate::look::STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            corners::reset_for_tests();
+            look::reset_for_tests();
+            Self(guard)
+        }
+    }
+
+    impl Drop for Isolated {
+        fn drop(&mut self) {
+            corners::reset_for_tests();
+            look::reset_for_tests();
+        }
+    }
+
+    fn run(class: ctheme::Container<'static>, theme: &cosmic::Theme) -> iced_container::Style {
+        match class {
+            ctheme::Container::Custom(f) => f(theme),
+            _ => panic!("skin styles are custom containers"),
+        }
+    }
+
     #[test]
     fn names_and_normalize() {
         assert_eq!(KEY, "skin");
@@ -404,6 +430,7 @@ mod tests {
 
     #[test]
     fn themes_follow_skin_and_corners() {
+        let _iso = Isolated::new();
         for skin in SKINS.into_iter().skip(1) {
             let st = style(skin).unwrap();
             let t = theme(skin, "square").unwrap();
@@ -434,6 +461,43 @@ mod tests {
         assert_eq!(sub_card_colors(None, base), (alpha(base, 0.04), alpha(base, 0.12)));
         assert_eq!(pill_colors(Some(st), base), (alpha(st.accent, 0.24), Some(alpha(st.border_tint, 0.48))));
         assert_eq!(pill_colors(None, base), (alpha(base, 0.12), None));
+    }
+
+    #[test]
+    fn container_styles() {
+        let _iso = Isolated::new();
+        let t = cosmic::Theme::dark();
+        let base = Color::from(t.cosmic().on_bg_color());
+        let st = style("synthwave").unwrap();
+        for (choice, radius, small, pill_r) in [("rounded", 12.0, 4.0, 999.0), ("square", 0.0, 0.0, 0.0)] {
+            corners::set_current(choice);
+            let bg = |s: &iced_container::Style| match s.background {
+                Some(Background::Color(c)) => c,
+                _ => panic!("colour background"),
+            };
+            // card: radius; skin border width, Native 1.
+            let c = run(card("synthwave"), &t);
+            assert_eq!(bg(&c), alpha(st.bg_tint, 0.28), "{choice}");
+            assert_eq!(c.border, Border { radius: radius.into(), width: 1.5, color: alpha(st.border_tint, 0.48) });
+            let c = run(card("native"), &t);
+            assert_eq!(bg(&c), alpha(base, 0.05));
+            assert_eq!(c.border, Border { radius: radius.into(), width: 1.0, color: alpha(base, 0.10) });
+            // sub-card: small radius, always 1 px.
+            let c = run(sub_card("synthwave"), &t);
+            assert_eq!(bg(&c), alpha(st.bg_tint, 0.22));
+            assert_eq!(c.border, Border { radius: small.into(), width: 1.0, color: alpha(st.border_tint, 0.40) });
+            let c = run(sub_card("native"), &t);
+            assert_eq!(bg(&c), alpha(base, 0.04));
+            assert_eq!(c.border, Border { radius: small.into(), width: 1.0, color: alpha(base, 0.12) });
+            // pill: pill radius; 1 px border in a skin, none (0) in Native.
+            let c = run(pill("synthwave"), &t);
+            assert_eq!(bg(&c), alpha(st.accent, 0.24));
+            assert_eq!(c.border, Border { radius: pill_r.into(), width: 1.0, color: alpha(st.border_tint, 0.48) });
+            let c = run(pill("native"), &t);
+            assert_eq!(bg(&c), alpha(base, 0.12));
+            assert_eq!(c.border, Border { radius: pill_r.into(), ..Default::default() });
+            assert_eq!(c.border.width, 0.0);
+        }
     }
 
     #[test]
