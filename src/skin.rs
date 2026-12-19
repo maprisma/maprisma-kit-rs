@@ -9,6 +9,11 @@
 //!
 //! [`apply_popup`] (an applet popup) needs the feature `skin-applet`.
 
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use cosmic::iced::widget::container as iced_container;
 use cosmic::iced::{Background, Border, Color, Length};
 use cosmic::widget::{container, space};
@@ -19,8 +24,17 @@ use crate::{corners, look};
 /// The settings JSON key of the skin choice.
 pub const KEY: &str = "skin";
 
+/// Per-app skin value meaning "follow the global Maprisma skin".
+pub const FOLLOW: &str = "follow";
+
 /// The skins in menu order; the first is Native.
 pub const SKINS: [&str; 6] = ["native", "synthwave", "cozy", "terminal", "disco", "zen"];
+
+/// Per-app skin choices in menu order; the first is Follow Maprisma.
+pub const APP_SKINS: [&str; 7] = [FOLLOW, "native", "synthwave", "cozy", "terminal", "disco", "zen"];
+
+const GLOBAL_WINDOWS_MAX_BYTES: u64 = 4096;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The colours of a non-native skin.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +73,136 @@ impl Style {
 /// A known skin as it is, anything else `"native"` (case matters, as in the settings files).
 pub fn normalize(skin: &str) -> &'static str {
     SKINS.iter().find(|s| **s == skin).copied().unwrap_or("native")
+}
+
+/// Normalizes a per-app skin choice: `None`, `Some("")`, and `Some("follow")` become
+/// [`FOLLOW`]; known skins stay as they are; anything else becomes `"native"`.
+pub fn normalize_app(skin: Option<&str>) -> &'static str {
+    match skin {
+        None | Some("") | Some(FOLLOW) => FOLLOW,
+        Some(s) => normalize(s),
+    }
+}
+
+fn config_dir() -> PathBuf {
+    match std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        Some(p) if p.is_absolute() => p,
+        _ => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(".config"),
+    }
+}
+
+fn global_windows_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("maprisma").join("windows.json")
+}
+
+fn read_small(path: &Path, max: u64) -> Option<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len().saturating_add(1) as usize);
+    file.take(max.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max {
+        return None;
+    }
+    Some(buf)
+}
+
+/// Reads the global Maprisma skin from `<config_dir>/maprisma/windows.json`, returning
+/// `"native"` if missing, unreadable, or invalid.
+pub fn read_global_skin_in(config_dir: &Path) -> &'static str {
+    let Some(bytes) = read_small(&global_windows_path(config_dir), GLOBAL_WINDOWS_MAX_BYTES) else {
+        return "native";
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return "native";
+    };
+    val.get(KEY)
+        .and_then(|v| v.as_str())
+        .map(normalize)
+        .unwrap_or("native")
+}
+
+/// Reads the global Maprisma skin from `$XDG_CONFIG_HOME/maprisma/windows.json`.
+pub fn read_global_skin() -> &'static str {
+    read_global_skin_in(&config_dir())
+}
+
+/// Writes the global Maprisma skin into `<config_dir>/maprisma/windows.json`, preserving any
+/// existing JSON object keys and replacing the file atomically.
+pub fn write_global_skin_in(config_dir: &Path, skin: &str) -> std::io::Result<()> {
+    let path = global_windows_path(config_dir);
+    let mut map = read_small(&path, GLOBAL_WINDOWS_MAX_BYTES)
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|val| val.as_object().cloned())
+        .unwrap_or_default();
+    map.insert(KEY.to_string(), serde_json::Value::String(normalize(skin).to_string()));
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"))?;
+    std::fs::create_dir_all(parent)?;
+
+    let data = serde_json::to_vec_pretty(&serde_json::Value::Object(map))
+        .map_err(std::io::Error::other)?;
+    for _ in 0..32 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".windows.json.tmp-{}-{seq}", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&tmp_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let write_res = file.write_all(&data).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file",
+    ))
+}
+
+/// Writes the global Maprisma skin into `$XDG_CONFIG_HOME/maprisma/windows.json`.
+pub fn write_global_skin(skin: &str) -> std::io::Result<()> {
+    write_global_skin_in(&config_dir(), skin)
+}
+
+/// Resolves an app's effective skin against `<config_dir>/maprisma/windows.json`.
+pub fn resolve_app_skin_in(config_dir: &Path, app_skin: Option<&str>) -> &'static str {
+    let norm = normalize_app(app_skin);
+    if norm != FOLLOW {
+        norm
+    } else {
+        read_global_skin_in(config_dir)
+    }
+}
+
+/// Resolves an app's effective skin against `$XDG_CONFIG_HOME/maprisma/windows.json`.
+pub fn resolve_app_skin(app_skin: Option<&str>) -> &'static str {
+    resolve_app_skin_in(&config_dir(), app_skin)
 }
 
 const fn rgb(c: [u8; 3]) -> Color {
@@ -131,9 +275,13 @@ pub fn style(skin: &str) -> Option<Style> {
     })
 }
 
-/// The skin's name through the app's `tr` (English source texts "Native", "Synthwave", "Cozy",
-/// "Terminal", "Disco", "Zen"). An English-only app passes `String::from` or `|s| s`.
+/// The skin's name through the app's `tr` (English source texts "Follow Maprisma", "Native",
+/// "Synthwave", "Cozy", "Terminal", "Disco", "Zen"). An English-only app passes `String::from`
+/// or `|s| s`.
 pub fn label<R>(skin: &str, tr: impl FnOnce(&'static str) -> R) -> R {
+    if skin == FOLLOW {
+        return tr("Follow Maprisma");
+    }
     tr(match normalize(skin) {
         "synthwave" => "Synthwave",
         "cozy" => "Cozy",
@@ -415,6 +563,7 @@ mod tests {
     #[test]
     fn labels_go_through_tr() {
         for (skin, text) in [
+            ("follow", "Follow Maprisma"),
             ("native", "Native"),
             ("synthwave", "Synthwave"),
             ("cozy", "Cozy"),
@@ -426,6 +575,107 @@ mod tests {
             assert_eq!(label(skin, |s| s), text);
             assert_eq!(label(skin, |s| format!("<{s}>")), format!("<{text}>"));
         }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn app_skin_constants_and_normalize_app() {
+        assert_eq!(FOLLOW, "follow");
+        assert_eq!(
+            APP_SKINS,
+            ["follow", "native", "synthwave", "cozy", "terminal", "disco", "zen"]
+        );
+        assert_eq!(normalize_app(None), "follow");
+        assert_eq!(normalize_app(Some("")), "follow");
+        assert_eq!(normalize_app(Some("follow")), "follow");
+        assert_eq!(normalize_app(Some("bogus")), "native");
+        assert_eq!(normalize_app(Some("Follow")), "native");
+        for skin in SKINS {
+            assert_eq!(normalize_app(Some(skin)), skin);
+        }
+    }
+
+    #[test]
+    fn read_and_write_global_skin_in_preserves_keys_and_bounds_reads() {
+        let dir = TempDir::new("skin-global");
+        // Missing file -> "native".
+        assert_eq!(read_global_skin_in(&dir.0), "native");
+
+        let maprisma_dir = dir.0.join("maprisma");
+        let windows_path = maprisma_dir.join("windows.json");
+
+        // Write creates parent dir and writes normalized skin.
+        write_global_skin_in(&dir.0, "synthwave").unwrap();
+        assert_eq!(read_global_skin_in(&dir.0), "synthwave");
+
+        // Preserves existing keys like `style` and `theme_blur`.
+        std::fs::write(
+            &windows_path,
+            r#"{"style":"glass","theme_blur":true,"skin":"zen"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_global_skin_in(&dir.0), "zen");
+
+        write_global_skin_in(&dir.0, "cozy").unwrap();
+        assert_eq!(read_global_skin_in(&dir.0), "cozy");
+        let raw = std::fs::read_to_string(&windows_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["style"], "glass");
+        assert_eq!(parsed["theme_blur"], true);
+        assert_eq!(parsed["skin"], "cozy");
+
+        // Unknown skin normalizes to "native" on write and read.
+        write_global_skin_in(&dir.0, "bogus").unwrap();
+        assert_eq!(read_global_skin_in(&dir.0), "native");
+
+        // Invalid JSON -> "native".
+        std::fs::write(&windows_path, "not json").unwrap();
+        assert_eq!(read_global_skin_in(&dir.0), "native");
+
+        // Over 4096 bytes -> "native".
+        let big = format!(r#"{{"skin":"disco","pad":"{}"}}"#, "x".repeat(4100));
+        std::fs::write(&windows_path, big).unwrap();
+        assert_eq!(read_global_skin_in(&dir.0), "native");
+
+        // Symlink -> "native".
+        let target = dir.0.join("target.json");
+        std::fs::write(&target, r#"{"skin":"terminal"}"#).unwrap();
+        std::fs::remove_file(&windows_path).unwrap();
+        std::os::unix::fs::symlink(&target, &windows_path).unwrap();
+        assert_eq!(read_global_skin_in(&dir.0), "native");
+    }
+
+    #[test]
+    fn resolve_app_skin_in_follows_global_only_when_follow() {
+        let dir = TempDir::new("skin-resolve");
+        assert_eq!(resolve_app_skin_in(&dir.0, None), "native");
+        assert_eq!(resolve_app_skin_in(&dir.0, Some("follow")), "native");
+        assert_eq!(resolve_app_skin_in(&dir.0, Some("")), "native");
+
+        write_global_skin_in(&dir.0, "disco").unwrap();
+        assert_eq!(resolve_app_skin_in(&dir.0, None), "disco");
+        assert_eq!(resolve_app_skin_in(&dir.0, Some("follow")), "disco");
+        assert_eq!(resolve_app_skin_in(&dir.0, Some("")), "disco");
+        assert_eq!(resolve_app_skin_in(&dir.0, Some("native")), "native");
+        assert_eq!(resolve_app_skin_in(&dir.0, Some("terminal")), "terminal");
+        assert_eq!(resolve_app_skin_in(&dir.0, Some("unknown")), "native");
     }
 
     #[test]
