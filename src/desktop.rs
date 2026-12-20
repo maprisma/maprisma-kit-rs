@@ -1,7 +1,7 @@
 //! Unified Linux desktop environment detection for Maprisma apps (std-only, always available).
 //!
 //! Used consistently by `look`, `window_size`, and `present`:
-//! - `MAPRISMA_DESKTOP=cosmic|kde|hyprland|other` overrides detection (tests, screenshots).
+//! - `MAPRISMA_DESKTOP=cosmic|kde|hyprland|gnome|other` overrides detection (tests, screenshots).
 //! - Otherwise `XDG_CURRENT_DESKTOP` decides.
 //! - Only when `XDG_CURRENT_DESKTOP` is unset or empty (a service or wrapper that dropped it),
 //!   session fallbacks apply ([`desktop_in`]): `XDG_SESSION_DESKTOP` / `DESKTOP_SESSION`, then
@@ -16,6 +16,7 @@ pub enum Desktop {
     Cosmic,
     Kde,
     Hyprland,
+    Gnome,
     Other,
 }
 
@@ -25,6 +26,7 @@ pub fn desktop_from(forced: Option<&str>, current: &str) -> Desktop {
         Some("cosmic") => return Desktop::Cosmic,
         Some("kde") => return Desktop::Kde,
         Some("hyprland") => return Desktop::Hyprland,
+        Some("gnome") => return Desktop::Gnome,
         Some("other") => return Desktop::Other,
         _ => {}
     }
@@ -38,6 +40,8 @@ pub fn desktop_from(forced: Option<&str>, current: &str) -> Desktop {
         Desktop::Kde
     } else if names.iter().any(|n| n == "HYPRLAND") {
         Desktop::Hyprland
+    } else if names.iter().any(|n| n == "GNOME") {
+        Desktop::Gnome
     } else {
         Desktop::Other
     }
@@ -72,6 +76,8 @@ pub fn session_desktop(session: &str) -> Desktop {
             return Desktop::Kde;
         } else if name.starts_with("hyprland") {
             return Desktop::Hyprland;
+        } else if name == "gnome" || name.starts_with("gnome-") {
+            return Desktop::Gnome;
         }
     }
     Desktop::Other
@@ -82,7 +88,7 @@ pub fn session_desktop(session: &str) -> Desktop {
 pub fn desktop_in(forced: Option<&str>, current: &str, hints: &SessionHints) -> Desktop {
     let forced_valid = forced
         .map(|s| s.trim().to_ascii_lowercase())
-        .is_some_and(|f| matches!(f.as_str(), "cosmic" | "kde" | "hyprland" | "other"));
+        .is_some_and(|f| matches!(f.as_str(), "cosmic" | "kde" | "hyprland" | "gnome" | "other"));
     if forced_valid || !current.trim().is_empty() {
         return desktop_from(forced, current);
     }
@@ -151,7 +157,7 @@ mod tests {
         assert_eq!(desktop_from(None, "Hyprland"), Desktop::Hyprland);
         assert_eq!(desktop_from(None, "COSMIC"), Desktop::Cosmic);
         assert_eq!(desktop_from(None, "KDE"), Desktop::Kde);
-        assert_eq!(desktop_from(None, "ubuntu:GNOME"), Desktop::Other);
+        assert_eq!(desktop_from(None, "ubuntu:GNOME"), Desktop::Gnome);
         assert_eq!(desktop_from(Some("kde"), "Hyprland"), Desktop::Kde);
         assert_eq!(desktop_from(Some(" kde "), "Hyprland"), Desktop::Kde);
         assert_eq!(desktop_from(Some("bogus"), "COSMIC"), Desktop::Cosmic);
@@ -174,7 +180,7 @@ mod tests {
         );
         assert_eq!(
             desktop_in(None, "ubuntu:GNOME", &hints("KDE", false, true)),
-            Desktop::Other
+            Desktop::Gnome
         );
         // Unset or empty: the session's marks.
         assert_eq!(desktop_in(None, "", &none), Desktop::Other);
@@ -205,7 +211,7 @@ mod tests {
         assert_eq!(desktop_in(None, "", &hints(":", false, true)), Desktop::Kde);
         assert_eq!(
             desktop_in(None, "", &hints("gnome:gnome", false, false)),
-            Desktop::Other
+            Desktop::Gnome
         );
         // MAPRISMA_DESKTOP still wins, "other" too; a bogus one is ignored.
         assert_eq!(

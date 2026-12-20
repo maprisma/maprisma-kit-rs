@@ -14,7 +14,7 @@
 //! from a periodic tick).
 //!
 //! The desktop as maprisma-kit's `desktop` finds it (re-exported here):
-//! `MAPRISMA_DESKTOP=cosmic|kde|hyprland|other` overrides it; `XDG_CURRENT_DESKTOP` decides; only
+//! `MAPRISMA_DESKTOP=cosmic|kde|hyprland|gnome|other` overrides it; `XDG_CURRENT_DESKTOP` decides; only
 //! without it the session's other marks do ([desktop_in]).
 
 use std::path::{Path, PathBuf};
@@ -119,7 +119,7 @@ pub fn fonts_in(desktop: Desktop, kdeglobals: &Path, gsettings: impl Fn(&str) ->
     let (ui, mono) = match desktop {
         Desktop::Cosmic => return (None, None),
         Desktop::Kde => read_small(kdeglobals, 1024 * 1024).map(|t| kde_fonts(&t)).unwrap_or_default(),
-        Desktop::Hyprland | Desktop::Other => {
+        Desktop::Hyprland | Desktop::Gnome | Desktop::Other => {
             let family = |key: &str| gsettings(key).as_deref().and_then(gsettings_family);
             (family("font-name"), family("monospace-font-name"))
         }

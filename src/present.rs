@@ -23,7 +23,7 @@ impl From<Desktop> for Compositor {
         match desktop {
             Desktop::Hyprland => Compositor::Hyprland,
             Desktop::Kde => Compositor::Kde,
-            Desktop::Cosmic | Desktop::Other => Compositor::Other,
+            Desktop::Cosmic | Desktop::Gnome | Desktop::Other => Compositor::Other,
         }
     }
 }

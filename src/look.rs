@@ -211,7 +211,7 @@ pub fn read_palette(desktop: Desktop) -> Option<Palette> {
             &xdg("XDG_CONFIG_HOME", ".config").join("kdeglobals"),
             1024 * 1024,
         )?),
-        Desktop::Cosmic | Desktop::Other => return None,
+        Desktop::Cosmic | Desktop::Gnome | Desktop::Other => return None,
     };
     (!palette.is_empty()).then_some(palette)
 }
@@ -229,7 +229,7 @@ pub fn read_window_radius(desktop: Desktop) -> Option<f32> {
             parse_rounding(&stdout)
         }),
         Desktop::Kde => Some(8.0),
-        Desktop::Cosmic | Desktop::Other => None,
+        Desktop::Cosmic | Desktop::Gnome | Desktop::Other => None,
     }
 }
 
@@ -324,7 +324,7 @@ pub fn fonts_in(
         Desktop::Kde => read_small(kdeglobals, 1024 * 1024)
             .map(|t| kde_fonts(&t))
             .unwrap_or_default(),
-        Desktop::Hyprland | Desktop::Other => {
+        Desktop::Hyprland | Desktop::Gnome | Desktop::Other => {
             let family = |key: &str| gsettings(key).as_deref().and_then(gsettings_family);
             (family("font-name"), family("monospace-font-name"))
         }
@@ -573,7 +573,7 @@ fn colour_file(desktop: Desktop) -> Option<PathBuf> {
             Some(xdg("XDG_STATE_HOME", ".local/state").join("maprisma-shell/scheme.json"))
         }
         Desktop::Kde => Some(xdg("XDG_CONFIG_HOME", ".config").join("kdeglobals")),
-        Desktop::Cosmic | Desktop::Other => None,
+        Desktop::Cosmic | Desktop::Gnome | Desktop::Other => None,
     }
 }
 
@@ -681,7 +681,7 @@ fn sample(desktop: Desktop, probes: &Probes, src: &Sources<'_>, now: Instant) ->
             None => (src.gsettings)("text-scaling-factor").map_or(1.0, |s| parse_text_scale(&s)),
         };
         let fonts = match desktop {
-            Desktop::Hyprland | Desktop::Other if src.fonts => {
+            Desktop::Hyprland | Desktop::Gnome | Desktop::Other if src.fonts => {
                 let family = |key: &str| (src.gsettings)(key).as_deref().and_then(gsettings_family);
                 Some((
                     clean_family(family("font-name")),
@@ -1027,7 +1027,7 @@ mod tests {
         assert_eq!(desktop_from(None, "Hyprland"), Desktop::Hyprland);
         assert_eq!(desktop_from(None, "COSMIC"), Desktop::Cosmic);
         assert_eq!(desktop_from(None, "KDE"), Desktop::Kde);
-        assert_eq!(desktop_from(None, "ubuntu:GNOME"), Desktop::Other);
+        assert_eq!(desktop_from(None, "ubuntu:GNOME"), Desktop::Gnome);
         assert_eq!(desktop_from(Some("kde"), "Hyprland"), Desktop::Kde);
         assert_eq!(desktop_from(Some("bogus"), "COSMIC"), Desktop::Cosmic);
     }

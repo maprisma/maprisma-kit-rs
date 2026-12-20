@@ -1302,6 +1302,7 @@ fn desktop_name_str(d: Desktop) -> &'static str {
         Desktop::Cosmic => "cosmic",
         Desktop::Kde => "kde",
         Desktop::Hyprland => "hyprland",
+        Desktop::Gnome => "gnome",
         Desktop::Other => "other",
     }
 }
